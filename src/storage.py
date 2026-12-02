@@ -32,7 +32,8 @@ CREATE TABLE IF NOT EXISTS watchlist (
     pool_address TEXT PRIMARY KEY,
     added_at TEXT NOT NULL,
     last_reserve_usd REAL,
-    last_checked_at TEXT
+    last_checked_at TEXT,
+    kind TEXT NOT NULL DEFAULT 'watch'
 );
 CREATE TABLE IF NOT EXISTS decisions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -67,6 +68,10 @@ class Store:
         # check_same_thread=False: the dashboard serves from worker threads.
         self._db = sqlite3.connect(path, check_same_thread=False)
         self._db.executescript(SCHEMA)
+        # Migration for databases created before the watchlist kind column.
+        cols = {r[1] for r in self._db.execute("PRAGMA table_info(watchlist)")}
+        if "kind" not in cols:
+            self._db.execute("ALTER TABLE watchlist ADD COLUMN kind TEXT NOT NULL DEFAULT 'watch'")
         self._db.commit()
 
     def close(self) -> None:
@@ -94,24 +99,25 @@ class Store:
         )
         self._db.commit()
 
-    def watch_add(self, pool_address: str, reserve_usd: float, at: str) -> None:
+    def watch_add(self, pool_address: str, reserve_usd: float, at: str, kind: str = "watch") -> None:
         self._db.execute(
             """
-            INSERT INTO watchlist (pool_address, added_at, last_reserve_usd, last_checked_at)
-            VALUES (?, ?, ?, ?)
+            INSERT INTO watchlist (pool_address, added_at, last_reserve_usd, last_checked_at, kind)
+            VALUES (?, ?, ?, ?, ?)
             ON CONFLICT(pool_address) DO UPDATE SET last_reserve_usd = excluded.last_reserve_usd,
-                last_checked_at = excluded.last_checked_at
+                last_checked_at = excluded.last_checked_at, kind = excluded.kind
             """,
-            (pool_address, at, reserve_usd, at),
+            (pool_address, at, reserve_usd, at, kind),
         )
         self._db.commit()
 
     def watch_all(self) -> list[dict]:
         rows = self._db.execute(
-            "SELECT pool_address, last_reserve_usd, last_checked_at FROM watchlist"
+            "SELECT pool_address, last_reserve_usd, last_checked_at, kind FROM watchlist"
         ).fetchall()
         return [
-            {"pool_address": r[0], "last_reserve_usd": r[1], "last_checked_at": r[2]} for r in rows
+            {"pool_address": r[0], "last_reserve_usd": r[1], "last_checked_at": r[2], "kind": r[3]}
+            for r in rows
         ]
 
     def save_decision(self, decided_at: str, pool_address: str, result, snapshot_id: int | None,
@@ -191,6 +197,11 @@ class Store:
         self._db.execute("DELETE FROM watchlist WHERE pool_address = ?", (pool_address,))
         self._db.commit()
 
-    def watch_count(self) -> int:
-        row = self._db.execute("SELECT COUNT(*) FROM watchlist").fetchone()
+    def watch_count(self, kind: str | None = None) -> int:
+        if kind is None:
+            row = self._db.execute("SELECT COUNT(*) FROM watchlist").fetchone()
+        else:
+            row = self._db.execute(
+                "SELECT COUNT(*) FROM watchlist WHERE kind = ?", (kind,)
+            ).fetchone()
         return int(row[0]) if row else 0

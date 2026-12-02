@@ -103,6 +103,14 @@ class CoinGeckoClient:
             {"include": "base_token,quote_token,dex"},
         )
 
+    async def megafilter(self, network: str = "solana") -> FetchResult:
+        """Pools matching broad filters; catches young pools that already
+        crossed the reserve threshold but scrolled off the new_pools page."""
+        return await self._get(
+            "/onchain/pools/megafilter",
+            {"networks": network, "include": "base_token,quote_token,dex"},
+        )
+
     async def pool_detail(self, network: str, address: str) -> FetchResult:
         return await self._get(
             f"/onchain/networks/{network}/pools/{address}",

@@ -18,8 +18,11 @@ from .solana_verifier import SolanaVerifier
 from .storage import Store
 
 MIN_RESERVE_USD = 5_000
+NURSERY_MIN_RESERVE_USD = 1_000
+NURSERY_DROP_RESERVE_USD = 500
 MAX_POOL_AGE_MINUTES = 24 * 60
 WATCHLIST_CAP = 20
+NURSERY_CAP = 30
 ALERT_COOLDOWN = timedelta(minutes=30)
 RESEARCH_INTERVAL_S = 120
 MONITOR_INTERVAL_S = 60
@@ -62,28 +65,42 @@ class Agent:
         self.store.close()
 
     async def research_cycle(self) -> list[dict]:
-        """Discover new/trending Solana pools and evaluate fresh candidates."""
+        """Discover young Solana pools and evaluate fresh candidates.
+
+        Sources: new_pools (brand-new), trending_pools, and megafilter
+        (catches young pools that already crossed the reserve threshold but
+        scrolled off the new_pools page). Young pools below the reserve
+        threshold enter the nursery and are promoted by the monitor cycle
+        once their reserve crosses it.
+        """
         evaluated: list[dict] = []
-        for fetch in (self.client.new_pools, self.client.trending_pools):
+        seen: set[str] = set()
+        for fetch in (self.client.new_pools, self.client.trending_pools, self.client.megafilter):
             result = await fetch()
             snapshot_id = self.store.save_snapshot(result.fetched_at, result.endpoint, None, result.raw)
             for item in result.raw.get("data", []) or []:
                 pool = parse_pool(item, result.fetched_at)
-                if not pool["address"]:
+                if not pool["address"] or pool["address"] in seen:
                     continue
+                seen.add(pool["address"])
                 self.store.upsert_pool(pool, result.fetched_at)
                 self.store.add_reserve_sample(pool["address"], result.fetched_at, pool["reserve_in_usd"])
-                if pool["reserve_in_usd"] < MIN_RESERVE_USD:
-                    continue
                 if pool["pool_age_minutes"] > MAX_POOL_AGE_MINUTES:
                     continue
-                outcome = await self._evaluate_and_act(pool, result.fetched_at, snapshot_id, result.raw)
-                evaluated.append(outcome)
+                if pool["reserve_in_usd"] >= MIN_RESERVE_USD:
+                    outcome = await self._evaluate_and_act(pool, result.fetched_at, snapshot_id, result.raw)
+                    evaluated.append(outcome)
+                elif pool["reserve_in_usd"] >= NURSERY_MIN_RESERVE_USD:
+                    if self.store.watch_count("nursery") < NURSERY_CAP:
+                        self.store.watch_add(pool["address"], pool["reserve_in_usd"],
+                                             result.fetched_at, kind="nursery")
         return evaluated
 
     async def monitor_cycle(self) -> list[dict]:
         """Re-check watchlisted pools; the 15-minute reserve baseline comes
-        from stored samples so drain detection uses real history."""
+        from stored samples so drain detection uses real history. Nursery
+        pools are only reserve-checked (cheap) until they cross the reserve
+        threshold, then promoted and fully evaluated."""
         outcomes: list[dict] = []
         for entry in self.store.watch_all():
             address = entry["pool_address"]
@@ -95,6 +112,15 @@ class Agent:
             pool = parse_pool(data, result.fetched_at)
             self.store.upsert_pool(pool, result.fetched_at)
             self.store.add_reserve_sample(address, result.fetched_at, pool["reserve_in_usd"])
+            if entry.get("kind") == "nursery":
+                if pool["reserve_in_usd"] >= MIN_RESERVE_USD and pool["pool_age_minutes"] <= MAX_POOL_AGE_MINUTES:
+                    self.store.watch_add(address, pool["reserve_in_usd"], result.fetched_at, kind="watch")
+                elif pool["pool_age_minutes"] > MAX_POOL_AGE_MINUTES or pool["reserve_in_usd"] < NURSERY_DROP_RESERVE_USD:
+                    self.store.watch_remove(address)
+                    continue
+                else:
+                    self.store.watch_add(address, pool["reserve_in_usd"], result.fetched_at, kind="nursery")
+                    continue
             target = (datetime.fromisoformat(result.fetched_at) - timedelta(minutes=15)).isoformat()
             reserve_15m = self.store.reserve_near(address, target)
             outcome = await self._evaluate_and_act(pool, result.fetched_at, snapshot_id, result.raw, reserve_15m)
@@ -122,8 +148,8 @@ class Agent:
                 if alert_sent:
                     self.store.record_alert(pool["address"], result.decision.value, decided_at)
         elif result.decision is Decision.WATCHLIST:
-            if self.store.watch_count() < WATCHLIST_CAP:
-                self.store.watch_add(pool["address"], pool["reserve_in_usd"], decided_at)
+            if self.store.watch_count("watch") < WATCHLIST_CAP:
+                self.store.watch_add(pool["address"], pool["reserve_in_usd"], decided_at, kind="watch")
         elif result.decision is Decision.IGNORE:
             self.store.watch_remove(pool["address"])
 

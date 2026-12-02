@@ -46,6 +46,10 @@ class FakeClient:
         now = datetime.now(timezone.utc).isoformat()
         return FetchResult("/onchain/networks/solana/trending_pools", now, {"data": []})
 
+    async def megafilter(self, network="solana"):
+        now = datetime.now(timezone.utc).isoformat()
+        return FetchResult("/onchain/pools/megafilter", now, {"data": []})
+
     async def pool_detail(self, network, address):
         now = datetime.now(timezone.utc).isoformat()
         return FetchResult(f"/onchain/networks/solana/pools/{address}", now,
@@ -113,3 +117,31 @@ def test_monitor_cycle_detects_drain(tmp_path):
     assert len(outcomes) == 1
     assert outcomes[0]["decision"] == "ALERT_RISK"
     assert "LIQUIDITY_DRAIN" in outcomes[0]["flags"]
+
+
+def test_research_puts_thin_young_pool_in_nursery(tmp_path):
+    agent, store, notifier = _agent(tmp_path)
+    asyncio.run(agent.research_cycle())
+    entries = {e["pool_address"]: e for e in store.watch_all()}
+    # PoolThin222 ($3,000) is below the $5,000 gate but above the nursery floor.
+    assert entries["PoolThin222"]["kind"] == "nursery"
+
+
+def test_monitor_promotes_nursery_pool_over_threshold(tmp_path):
+    agent, store, notifier = _agent(tmp_path, detail_reserve=48_210)
+    now = datetime.now(timezone.utc).isoformat()
+    store.watch_add("PoolThin222", 3_000, now, kind="nursery")
+    outcomes = asyncio.run(agent.monitor_cycle())
+    assert len(outcomes) == 1
+    assert outcomes[0]["pool"] == "PoolThin222"
+    entries = {e["pool_address"]: e for e in store.watch_all()}
+    assert entries["PoolThin222"]["kind"] == "watch"
+
+
+def test_monitor_drops_nursery_pool_below_floor(tmp_path):
+    agent, store, notifier = _agent(tmp_path, detail_reserve=120)
+    now = datetime.now(timezone.utc).isoformat()
+    store.watch_add("PoolThin222", 3_000, now, kind="nursery")
+    outcomes = asyncio.run(agent.monitor_cycle())
+    assert outcomes == []
+    assert store.watch_all() == []
