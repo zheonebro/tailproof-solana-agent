@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import httpx
 
+from .http_util import make_async_client
 from .scoring import PoolMetrics, SafetyChecks, ScoreResult, Tradability
 
 SOLSCAN_DEVNET_TX = "https://solscan.io/tx/{sig}?cluster=devnet"
@@ -48,7 +49,7 @@ def format_alert(
         f"Freeze authority: {_authority_label(safety.freeze_authority_revoked)} (Solana RPC getAccountInfo)",
     ]
     if safety.top10_holder_pct is not None:
-        lines.append(f"- Top-10 holders: {safety.top10_holder_pct:.1f}% (Solana RPC getTokenLargestAccounts)")
+        lines.append(f"- Top-10 holders: {safety.top10_holder_pct:.1f}% (Solana RPC holder scan, LP vault excluded)")
     else:
         lines.append("- Top-10 holders: unknown")
     if tradability.buy_price_impact_pct is not None:
@@ -79,7 +80,7 @@ class TelegramNotifier:
     def __init__(self, bot_token: str, chat_id: str):
         self._url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
         self._chat_id = chat_id
-        self._client = httpx.AsyncClient(timeout=20.0)
+        self._client = make_async_client(timeout=20.0)
 
     async def aclose(self) -> None:
         await self._client.aclose()

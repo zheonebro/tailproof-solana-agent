@@ -13,6 +13,8 @@ from datetime import datetime, timezone
 
 import httpx
 
+from .http_util import make_async_client
+
 BASE_URL = "https://pro-api.coingecko.com/api/v3"
 
 
@@ -57,7 +59,7 @@ class RateLimiter:
 
 class CoinGeckoClient:
     def __init__(self, api_key: str, per_minute: int = 400, timeout: float = 20.0):
-        self._client = httpx.AsyncClient(
+        self._client = make_async_client(
             base_url=BASE_URL,
             headers={"x-cg-pro-api-key": api_key, "accept": "application/json"},
             timeout=timeout,

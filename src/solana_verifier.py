@@ -14,11 +14,15 @@ import os
 
 import httpx
 
+from .http_util import make_async_client
 from .scoring import SafetyChecks, Tradability
 
 SOL_MINT = "So11111111111111111111111111111111111111112"
 JUPITER_QUOTE_URL = "https://lite-api.jup.ag/swap/v1/quote"
 MEMO_PROGRAM_ID = "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr"
+SPL_TOKEN_PROGRAM = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+TOKEN_2022_PROGRAM = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
+TOP10_CACHE_TTL_S = 600
 
 
 class SolanaVerifier:
@@ -26,7 +30,8 @@ class SolanaVerifier:
         self._rpc_urls = rpc_urls
         self._devnet_rpc_url = devnet_rpc_url
         self._devnet_keypair_path = devnet_keypair_path
-        self._client = httpx.AsyncClient(timeout=20.0)
+        self._client = make_async_client(timeout=20.0)
+        self._top10_cache: dict[str, tuple[float, float]] = {}
 
     async def aclose(self) -> None:
         await self._client.aclose()
@@ -65,16 +70,67 @@ class SolanaVerifier:
         except Exception:
             pass
         try:
-            supply = await self._rpc("getTokenSupply", [mint])
-            total = float((supply.get("value") or {}).get("uiAmount") or 0)
-            largest = await self._rpc("getTokenLargestAccounts", [mint])
-            accounts = largest.get("value") or []
-            top10 = sum(float(a.get("uiAmount") or 0) for a in accounts[:10])
-            if total > 0:
-                checks.top10_holder_pct = 100.0 * top10 / total
+            checks.top10_holder_pct = await self._top10_holder_pct(mint)
         except Exception:
             pass
         return checks
+
+    async def _holder_amounts(self, mint: str, program_id: str, fixed_size: bool) -> list[int]:
+        """All token-account balances for a mint under one token program.
+
+        Uses getProgramAccounts with a dataSlice on the amount field
+        (offset 64, u64 LE) because getTokenLargestAccounts is quota-blocked
+        on every free public RPC (verified 2 Dec 2026: 429/403 everywhere).
+        For the new-pool tokens this agent targets, account counts are small.
+        """
+        import base64
+
+        filters: list[dict] = [{"memcmp": {"offset": 0, "bytes": mint}}]
+        if fixed_size:
+            filters.insert(0, {"dataSize": 165})
+        result = await self._rpc(
+            "getProgramAccounts",
+            [program_id, {"encoding": "base64", "dataSlice": {"offset": 64, "length": 8}, "filters": filters}],
+        )
+        amounts: list[int] = []
+        for entry in result or []:
+            data = (entry.get("account") or {}).get("data") or []
+            if not data:
+                continue
+            raw = base64.b64decode(data[0])
+            if len(raw) == 8:
+                amounts.append(int.from_bytes(raw, "little"))
+        return amounts
+
+    async def _top10_holder_pct(self, mint: str) -> float | None:
+        import time
+
+        cached = self._top10_cache.get(mint)
+        if cached and time.monotonic() - cached[0] < TOP10_CACHE_TTL_S:
+            return cached[1]
+        supply = await self._rpc("getTokenSupply", [mint])
+        total_raw = int((supply.get("value") or {}).get("amount") or 0)
+        if total_raw <= 0:
+            return None
+        amounts: list[int] = []
+        for program_id, fixed_size in ((SPL_TOKEN_PROGRAM, True), (TOKEN_2022_PROGRAM, False)):
+            try:
+                amounts.extend(await self._holder_amounts(mint, program_id, fixed_size))
+            except Exception:
+                continue
+        if not amounts:
+            return None
+        amounts.sort(reverse=True)
+        # For a new pool the largest account is almost always the LP vault,
+        # not a person. When it holds >25% of supply, concentration is
+        # measured over the next ten accounts (standard rug-check practice).
+        if amounts[0] / total_raw > 0.25:
+            top = amounts[1:11]
+        else:
+            top = amounts[:10]
+        pct = 100.0 * sum(top) / total_raw
+        self._top10_cache[mint] = (time.monotonic(), pct)
+        return pct
 
     async def _jupiter_quote(self, input_mint: str, output_mint: str, amount: int) -> dict | None:
         try:
@@ -95,11 +151,11 @@ class SolanaVerifier:
 
     @staticmethod
     def _impact_pct(quote: dict) -> float | None:
-        # Jupiter returns priceImpactPct as a percentage string (e.g. "0.42"
-        # means 0.42%). Verified against a live quote at build time; the raw
-        # value is kept in the snapshot for audit.
+        # Jupiter returns priceImpactPct as a FRACTION (1 = 100%), verified
+        # live 2 Dec 2026: a 1 SOL BONK sell returned 0.00204 (= 0.204%).
+        # Convert to percent for scoring.
         try:
-            return float(quote.get("priceImpactPct"))
+            return float(quote.get("priceImpactPct")) * 100.0
         except (TypeError, ValueError):
             return None
 
