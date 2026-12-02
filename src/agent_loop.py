@@ -78,7 +78,11 @@ class Agent:
         evaluated: list[dict] = []
         seen: set[str] = set()
         for fetch in (self.client.new_pools, self.client.trending_pools, self.client.megafilter):
-            result = await fetch()
+            try:
+                result = await fetch()
+            except Exception as exc:  # one failing endpoint must not kill the cycle
+                print(f"[tailproof] research fetch failed: {exc}")
+                continue
             snapshot_id = self.store.save_snapshot(result.fetched_at, result.endpoint, None, result.raw)
             for item in result.raw.get("data", []) or []:
                 pool = parse_pool(item, result.fetched_at)
@@ -90,8 +94,11 @@ class Agent:
                 if pool["pool_age_minutes"] > MAX_POOL_AGE_MINUTES:
                     continue
                 if pool["reserve_in_usd"] >= MIN_RESERVE_USD:
-                    outcome = await self._evaluate_and_act(pool, result.fetched_at, snapshot_id, result.raw)
-                    evaluated.append(outcome)
+                    try:
+                        outcome = await self._evaluate_and_act(pool, result.fetched_at, snapshot_id, result.raw)
+                        evaluated.append(outcome)
+                    except Exception as exc:  # isolate per-pool failures
+                        print(f"[tailproof] evaluate failed for {pool['address']}: {exc}")
                 elif pool["reserve_in_usd"] >= NURSERY_MIN_RESERVE_USD:
                     if self.store.watch_count("nursery") < NURSERY_CAP:
                         self.store.watch_add(pool["address"], pool["reserve_in_usd"],
@@ -106,7 +113,11 @@ class Agent:
         outcomes: list[dict] = []
         for entry in self.store.watch_all():
             address = entry["pool_address"]
-            result = await self.client.pool_detail("solana", address)
+            try:
+                result = await self.client.pool_detail("solana", address)
+            except Exception as exc:  # one failing pool must not starve the cycle
+                print(f"[tailproof] monitor fetch failed for {address}: {exc}")
+                continue
             snapshot_id = self.store.save_snapshot(result.fetched_at, result.endpoint, address, result.raw)
             data = result.raw.get("data")
             if not data:
@@ -125,7 +136,11 @@ class Agent:
                     continue
             target = (datetime.fromisoformat(result.fetched_at) - timedelta(minutes=15)).isoformat()
             reserve_15m = self.store.reserve_near(address, target)
-            outcome = await self._evaluate_and_act(pool, result.fetched_at, snapshot_id, result.raw, reserve_15m)
+            try:
+                outcome = await self._evaluate_and_act(pool, result.fetched_at, snapshot_id, result.raw, reserve_15m)
+            except Exception as exc:  # isolate per-pool failures
+                print(f"[tailproof] monitor evaluate failed for {address}: {exc}")
+                continue
             outcomes.append(outcome)
         return outcomes
 
@@ -181,10 +196,10 @@ class Agent:
         while True:
             now = loop.time()
             try:
-                await self.monitor_cycle()
                 if now - last_research >= RESEARCH_INTERVAL_S:
                     await self.research_cycle()
                     last_research = now
+                await self.monitor_cycle()
                 if now - last_prune >= 3600:
                     self.store.prune_snapshots()
                     last_prune = now
