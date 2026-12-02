@@ -56,7 +56,9 @@ class Agent:
         self.verifier = verifier or SolanaVerifier(
             cfg.solana_rpc_urls, cfg.solana_devnet_rpc_url, cfg.devnet_keypair_path
         )
-        self.notifier = notifier or TelegramNotifier(cfg.telegram_bot_token, cfg.telegram_chat_id)
+        self.notifier = notifier or TelegramNotifier(
+            cfg.telegram_bot_token, cfg.telegram_chat_id, helper_path=cfg.telegram_helper_path
+        )
 
     async def aclose(self) -> None:
         await self.client.aclose()
@@ -204,7 +206,11 @@ def _unknown_tradability():
 
 
 async def _main() -> None:
-    cfg = Config.from_env(require_coingecko=True, require_telegram=True)
+    cfg = Config.from_env(require_coingecko=True, require_telegram=False)
+    if not cfg.telegram_chat_id or not (cfg.telegram_bot_token or cfg.telegram_helper_path):
+        raise RuntimeError(
+            "Telegram alerts need TELEGRAM_CHAT_ID plus TELEGRAM_BOT_TOKEN or TELEGRAM_HELPER_PATH"
+        )
     agent = Agent(cfg)
     try:
         await agent.run()

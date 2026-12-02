@@ -77,15 +77,23 @@ def format_alert(
 
 
 class TelegramNotifier:
-    def __init__(self, bot_token: str, chat_id: str):
+    """Sends alerts either directly with a bot token from the environment,
+    or through a local helper script that holds the credential elsewhere
+    (TELEGRAM_HELPER_PATH). The helper route keeps the token out of this
+    process entirely."""
+
+    def __init__(self, bot_token: str, chat_id: str, helper_path: str = ""):
         self._url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
         self._chat_id = chat_id
+        self._helper_path = helper_path
         self._client = make_async_client(timeout=20.0)
 
     async def aclose(self) -> None:
         await self._client.aclose()
 
     async def send(self, text: str) -> bool:
+        if self._helper_path:
+            return await self._send_via_helper(text)
         try:
             resp = await self._client.post(
                 self._url,
@@ -94,3 +102,26 @@ class TelegramNotifier:
             return resp.status_code == 200
         except Exception:
             return False
+
+    async def _send_via_helper(self, text: str) -> bool:
+        import asyncio
+        import tempfile
+        from pathlib import Path
+
+        tmp = None
+        try:
+            with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8") as fh:
+                fh.write(text)
+                tmp = fh.name
+            proc = await asyncio.create_subprocess_exec(
+                "python3", self._helper_path, "send-message",
+                "--chat-id", self._chat_id, "--text-file", tmp,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            )
+            out, _ = await proc.communicate()
+            return proc.returncode == 0 and b'"ok": true' in out
+        except Exception:
+            return False
+        finally:
+            if tmp:
+                Path(tmp).unlink(missing_ok=True)

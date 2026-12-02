@@ -27,6 +27,7 @@ class Config:
     coingecko_api_key: str = field(default="")
     telegram_bot_token: str = field(default="")
     telegram_chat_id: str = field(default="")
+    telegram_helper_path: str = field(default="")
     solana_rpc_urls: list[str] = field(default_factory=list)
     solana_devnet_rpc_url: str = "https://api.devnet.solana.com"
     devnet_keypair_path: str = "./devnet-wallet/keypair.json"
@@ -37,6 +38,7 @@ class Config:
             coingecko_api_key=_require("COINGECKO_API_KEY") if require_coingecko else os.environ.get("COINGECKO_API_KEY", ""),
             telegram_bot_token=_require("TELEGRAM_BOT_TOKEN") if require_telegram else os.environ.get("TELEGRAM_BOT_TOKEN", ""),
             telegram_chat_id=_require("TELEGRAM_CHAT_ID") if require_telegram else os.environ.get("TELEGRAM_CHAT_ID", ""),
+            telegram_helper_path=os.environ.get("TELEGRAM_HELPER_PATH", ""),
             solana_rpc_urls=[u.strip() for u in os.environ.get(
                 "SOLANA_RPC_URLS", "https://api.mainnet-beta.solana.com"
             ).split(",") if u.strip()],
