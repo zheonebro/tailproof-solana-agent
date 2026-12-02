@@ -1,0 +1,22 @@
+# Secrets — never commit
+.env
+*.env
+!.env.example
+
+# Local state
+*.db
+*.db-journal
+*.sqlite3
+data/
+logs/
+
+# Devnet keypair (devnet only, still never commit)
+*keypair*.json
+devnet-wallet/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/

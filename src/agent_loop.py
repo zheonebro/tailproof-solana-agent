@@ -1,0 +1,190 @@
+"""TailProof agent loop: Research -> Monitor -> Decide -> Act.
+
+Call budget: the Analyst plan allows 500k calls until 31 Dec. Research runs
+every 2 minutes (2 calls) and monitoring is capped at 20 watchlist pools
+(1 call each per minute), which keeps the whole hackathon window near
+300k calls worst case.
+"""
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timedelta, timezone
+
+from .coingecko_client import CoinGeckoClient, parse_pool
+from .config import Config
+from .notifier import TelegramNotifier, format_alert
+from .scoring import Decision, PoolMetrics, evaluate
+from .solana_verifier import SolanaVerifier
+from .storage import Store
+
+MIN_RESERVE_USD = 5_000
+MAX_POOL_AGE_MINUTES = 24 * 60
+WATCHLIST_CAP = 20
+ALERT_COOLDOWN = timedelta(minutes=30)
+RESEARCH_INTERVAL_S = 120
+MONITOR_INTERVAL_S = 60
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _metrics_from(pool: dict, reserve_15m_ago: float | None) -> PoolMetrics:
+    return PoolMetrics(
+        reserve_usd=pool["reserve_in_usd"],
+        reserve_usd_15m_ago=reserve_15m_ago,
+        volume_h1_usd=pool["volume_h1_usd"],
+        buys_m15=pool["buys_m15"],
+        sells_m15=pool["sells_m15"],
+        buys_h1=pool["buys_h1"],
+        sells_h1=pool["sells_h1"],
+        pool_age_minutes=pool["pool_age_minutes"],
+    )
+
+
+class Agent:
+    def __init__(self, cfg: Config, store: Store | None = None,
+                 client: CoinGeckoClient | None = None,
+                 verifier: SolanaVerifier | None = None,
+                 notifier: TelegramNotifier | None = None):
+        self.cfg = cfg
+        self.store = store or Store()
+        self.client = client or CoinGeckoClient(cfg.coingecko_api_key)
+        self.verifier = verifier or SolanaVerifier(
+            cfg.solana_rpc_urls, cfg.solana_devnet_rpc_url, cfg.devnet_keypair_path
+        )
+        self.notifier = notifier or TelegramNotifier(cfg.telegram_bot_token, cfg.telegram_chat_id)
+
+    async def aclose(self) -> None:
+        await self.client.aclose()
+        await self.verifier.aclose()
+        await self.notifier.aclose()
+        self.store.close()
+
+    async def research_cycle(self) -> list[dict]:
+        """Discover new/trending Solana pools and evaluate fresh candidates."""
+        evaluated: list[dict] = []
+        for fetch in (self.client.new_pools, self.client.trending_pools):
+            result = await fetch()
+            snapshot_id = self.store.save_snapshot(result.fetched_at, result.endpoint, None, result.raw)
+            for item in result.raw.get("data", []) or []:
+                pool = parse_pool(item, result.fetched_at)
+                if not pool["address"]:
+                    continue
+                self.store.upsert_pool(pool, result.fetched_at)
+                self.store.add_reserve_sample(pool["address"], result.fetched_at, pool["reserve_in_usd"])
+                if pool["reserve_in_usd"] < MIN_RESERVE_USD:
+                    continue
+                if pool["pool_age_minutes"] > MAX_POOL_AGE_MINUTES:
+                    continue
+                outcome = await self._evaluate_and_act(pool, result.fetched_at, snapshot_id, result.raw)
+                evaluated.append(outcome)
+        return evaluated
+
+    async def monitor_cycle(self) -> list[dict]:
+        """Re-check watchlisted pools; the 15-minute reserve baseline comes
+        from stored samples so drain detection uses real history."""
+        outcomes: list[dict] = []
+        for entry in self.store.watch_all():
+            address = entry["pool_address"]
+            result = await self.client.pool_detail("solana", address)
+            snapshot_id = self.store.save_snapshot(result.fetched_at, result.endpoint, address, result.raw)
+            data = result.raw.get("data")
+            if not data:
+                continue
+            pool = parse_pool(data, result.fetched_at)
+            self.store.upsert_pool(pool, result.fetched_at)
+            self.store.add_reserve_sample(address, result.fetched_at, pool["reserve_in_usd"])
+            target = (datetime.fromisoformat(result.fetched_at) - timedelta(minutes=15)).isoformat()
+            reserve_15m = self.store.reserve_near(address, target)
+            outcome = await self._evaluate_and_act(pool, result.fetched_at, snapshot_id, result.raw, reserve_15m)
+            outcomes.append(outcome)
+        return outcomes
+
+    async def _evaluate_and_act(self, pool: dict, fetched_at: str, snapshot_id: int,
+                                raw_snapshot: dict, reserve_15m_ago: float | None = None) -> dict:
+        metrics = _metrics_from(pool, reserve_15m_ago)
+        safety = await self.verifier.safety(pool["base_mint"]) if pool["base_mint"] else _unknown_safety()
+        tradability = await self.verifier.tradability(pool["base_mint"]) if pool["base_mint"] else _unknown_tradability()
+        result = evaluate(metrics, safety, tradability)
+        decided_at = _now().isoformat()
+
+        memo_signature: str | None = None
+        alert_sent = False
+        if result.decision in (Decision.ALERT_OPPORTUNITY, Decision.ALERT_RISK):
+            if self._cooldown_passed(pool["address"], result.decision.value):
+                memo_signature = await self.verifier.write_memo_receipt(
+                    pool["address"], result.total, result.decision.value, raw_snapshot
+                )
+                text = format_alert(pool, metrics, safety, tradability, result,
+                                    fetched_at, snapshot_id, memo_signature)
+                alert_sent = await self.notifier.send(text)
+                if alert_sent:
+                    self.store.record_alert(pool["address"], result.decision.value, decided_at)
+        elif result.decision is Decision.WATCHLIST:
+            if self.store.watch_count() < WATCHLIST_CAP:
+                self.store.watch_add(pool["address"], pool["reserve_in_usd"], decided_at)
+        elif result.decision is Decision.IGNORE:
+            self.store.watch_remove(pool["address"])
+
+        decision_id = self.store.save_decision(
+            decided_at, pool["address"], result, snapshot_id, memo_signature
+        )
+        return {
+            "pool": pool["address"],
+            "score": result.total,
+            "decision": result.decision.value,
+            "flags": result.flags,
+            "alert_sent": alert_sent,
+            "memo_signature": memo_signature,
+            "decision_id": decision_id,
+        }
+
+    def _cooldown_passed(self, pool_address: str, decision: str) -> bool:
+        last = self.store.last_alert_at(pool_address, decision)
+        if last is None:
+            return True
+        return _now() - datetime.fromisoformat(last) >= ALERT_COOLDOWN
+
+    async def run(self) -> None:
+        last_research = 0.0
+        last_prune = 0.0
+        loop = asyncio.get_running_loop()
+        while True:
+            now = loop.time()
+            try:
+                await self.monitor_cycle()
+                if now - last_research >= RESEARCH_INTERVAL_S:
+                    await self.research_cycle()
+                    last_research = now
+                if now - last_prune >= 3600:
+                    self.store.prune_snapshots()
+                    last_prune = now
+            except Exception as exc:  # keep the agent alive across API hiccups
+                print(f"[tailproof] cycle error: {exc}")
+            await asyncio.sleep(MONITOR_INTERVAL_S)
+
+
+def _unknown_safety():
+    from .scoring import SafetyChecks
+
+    return SafetyChecks()
+
+
+def _unknown_tradability():
+    from .scoring import Tradability
+
+    return Tradability()
+
+
+async def _main() -> None:
+    cfg = Config.from_env(require_coingecko=True, require_telegram=True)
+    agent = Agent(cfg)
+    try:
+        await agent.run()
+    finally:
+        await agent.aclose()
+
+
+if __name__ == "__main__":
+    asyncio.run(_main())
