@@ -62,6 +62,13 @@ Tests (scoring edge cases + pre-push secret scan):
 pytest tests/
 ```
 
+The Devnet memo wallet needs a small amount of Devnet SOL. The public RPC
+faucet is closed and the web faucet blocks automated agents, so fund the
+wallet once by any means (for example https://faucet.solana.com in a
+normal browser); afterwards `tools/devnet_pow.py` can refill it through
+the public proof-of-work faucet program. Memo receipts are optional: if
+the wallet is empty, alerts still go out and the receipt is skipped.
+
 ## Layout
 
 - `src/coingecko_client.py` — Analyst API client, rate limiter, raw snapshots
