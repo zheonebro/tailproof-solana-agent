@@ -132,22 +132,40 @@ class SolanaVerifier:
         self._top10_cache[mint] = (time.monotonic(), pct)
         return pct
 
-    async def _jupiter_quote(self, input_mint: str, output_mint: str, amount: int) -> dict | None:
-        try:
-            resp = await self._client.get(
-                JUPITER_QUOTE_URL,
-                params={
-                    "inputMint": input_mint,
-                    "outputMint": output_mint,
-                    "amount": amount,
-                    "slippageBps": 300,
-                },
-            )
-            if resp.status_code != 200:
-                return None
-            return resp.json()
-        except Exception:
-            return None
+    async def _jupiter_quote(self, input_mint: str, output_mint: str, amount: int) -> tuple[dict | None, bool]:
+        """Returns (quote, no_route_definitive).
+
+        A 400 from Jupiter means no route exists (definitive). A 429,
+        5xx, or network failure is transient: retry once, then report
+        unknown instead of a false honeypot verdict.
+        """
+        import asyncio
+
+        for attempt in range(2):
+            try:
+                resp = await self._client.get(
+                    JUPITER_QUOTE_URL,
+                    params={
+                        "inputMint": input_mint,
+                        "outputMint": output_mint,
+                        "amount": amount,
+                        "slippageBps": 300,
+                    },
+                )
+                if resp.status_code == 200:
+                    return resp.json(), False
+                if resp.status_code == 400:
+                    return None, True
+                if attempt == 0:
+                    await asyncio.sleep(1.0)
+                    continue
+                return None, False
+            except Exception:
+                if attempt == 0:
+                    await asyncio.sleep(1.0)
+                    continue
+                return None, False
+        return None, False
 
     @staticmethod
     def _impact_pct(quote: dict) -> float | None:
@@ -164,7 +182,7 @@ class SolanaVerifier:
         (token -> SOL). The reversed quote is the honeypot test: no route
         back to SOL means the token cannot be sold."""
         result = Tradability()
-        buy = await self._jupiter_quote(SOL_MINT, mint, 1_000_000_000)
+        buy, _buy_no_route = await self._jupiter_quote(SOL_MINT, mint, 1_000_000_000)
         if buy is None:
             result.buy_price_impact_pct = None
             result.sell_route_exists = None
@@ -174,9 +192,11 @@ class SolanaVerifier:
         if out_amount <= 0:
             result.sell_route_exists = False
             return result
-        sell = await self._jupiter_quote(mint, SOL_MINT, out_amount)
+        sell, sell_no_route = await self._jupiter_quote(mint, SOL_MINT, out_amount)
         if sell is None:
-            result.sell_route_exists = False
+            # Definitive no-route is a honeypot signal; a transient
+            # failure stays unknown and can never trigger a risk alert.
+            result.sell_route_exists = False if sell_no_route else None
         else:
             result.sell_route_exists = True
             result.sell_price_impact_pct = self._impact_pct(sell)

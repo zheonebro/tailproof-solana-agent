@@ -193,6 +193,68 @@ class Store:
         ).fetchone()
         return float(row[0]) if row else None
 
+    def reserve_baseline(self, pool_address: str, now_iso: str,
+                         window_minutes: float = 15.0, tolerance_minutes: float = 5.0) -> float | None:
+        """Reserve sample for drain detection: the sample closest to
+        ``window_minutes`` ago, but only when it was actually taken
+        within ``tolerance_minutes`` of that target.
+
+        Without the freshness window, a pool last sampled hours ago
+        (for example across an agent outage) would produce a
+        "dropped in 15m" verdict from a stale baseline. Returning None
+        means "insufficient history", never "no drain".
+        """
+        now = datetime.fromisoformat(now_iso)
+        target = now - timedelta(minutes=window_minutes)
+        lo = (target - timedelta(minutes=tolerance_minutes)).isoformat()
+        hi = (target + timedelta(minutes=tolerance_minutes)).isoformat()
+        rows = self._db.execute(
+            """
+            SELECT sampled_at, reserve_usd FROM reserve_samples
+            WHERE pool_address = ? AND sampled_at >= ? AND sampled_at <= ?
+            """,
+            (pool_address, lo, hi),
+        ).fetchall()
+        if not rows:
+            return None
+        best = min(rows, key=lambda r: abs((datetime.fromisoformat(r[0]) - target).total_seconds()))
+        return float(best[1])
+
+    def latest_reserve(self, pool_address: str) -> tuple[str, float] | None:
+        row = self._db.execute(
+            """
+            SELECT sampled_at, reserve_usd FROM reserve_samples
+            WHERE pool_address = ? ORDER BY sampled_at DESC LIMIT 1
+            """,
+            (pool_address,),
+        ).fetchone()
+        return (row[0], float(row[1])) if row else None
+
+    def sibling_pools(self, base_mint: str, exclude_address: str) -> list[dict]:
+        """Other known pools for the same token (migration successors)."""
+        rows = self._db.execute(
+            """
+            SELECT address, name, dex_id, pool_created_at FROM pools
+            WHERE base_mint = ? AND address != ?
+            """,
+            (base_mint, exclude_address),
+        ).fetchall()
+        return [
+            {"address": r[0], "name": r[1], "dex_id": r[2], "pool_created_at": r[3]}
+            for r in rows
+        ]
+
+    def watch_evict_oldest(self, kind: str) -> str | None:
+        """Remove the longest-tracked entry of a kind; returns its address."""
+        row = self._db.execute(
+            "SELECT pool_address FROM watchlist WHERE kind = ? ORDER BY added_at ASC LIMIT 1",
+            (kind,),
+        ).fetchone()
+        if not row:
+            return None
+        self.watch_remove(row[0])
+        return row[0]
+
     def watch_remove(self, pool_address: str) -> None:
         self._db.execute("DELETE FROM watchlist WHERE pool_address = ?", (pool_address,))
         self._db.commit()

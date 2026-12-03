@@ -12,9 +12,25 @@ Weights (total 100):
 
 Hard gates:
   - ALERT_OPPORTUNITY requires mint AND freeze authority explicitly revoked.
-  - A >30% liquidity drop inside 15 minutes is ALERT_RISK (drain).
+  - A >30% liquidity drop inside 15 minutes is ALERT_RISK (drain). The
+    caller must supply a baseline sampled 10-20 minutes ago; a stale
+    baseline never produces a drain verdict (see storage.reserve_baseline).
   - No Jupiter sell route (token -> SOL) at a decent score is ALERT_RISK
-    (honeypot / unsellable trap).
+    (honeypot / unsellable trap), except on bonding-curve DEXes where a
+    missing Jupiter route is expected before graduation unless holders
+    are also concentrated.
+
+Opportunity gates added at the 3 Dec 2026 preliminary evaluation gate
+(measured on live decisions from 2 Dec; see docs/evaluation-2026-12-03.md):
+pools that survived 60 minutes after an opportunity alert were all at
+least 6 hours old with 240+ hourly transactions and buy/sell price
+impact under 3%, while the two drained opportunity pools were 2-5
+minutes old and several alerts carried buy impact above 20% or under
+10 hourly transactions. ALERT_OPPORTUNITY therefore also requires:
+pool age >= 10 minutes, >= 10 hourly transactions, buy and sell price
+impact each known and <= 5%, and top-10 holder share known and <= 50%.
+A pool scoring >= 75 that fails a gate becomes WATCHLIST so the monitor
+keeps observing it instead of alerting on thin evidence.
 """
 from __future__ import annotations
 
@@ -30,6 +46,15 @@ class Decision(str, Enum):
     IGNORE = "IGNORE"
 
 
+BONDING_CURVE_DEXES = {"meteora-dbc", "pump-fun", "raydium-launchlab"}
+MIN_OPPORTUNITY_AGE_MINUTES = 10.0
+MIN_OPPORTUNITY_TX = 10
+MAX_OPPORTUNITY_IMPACT_PCT = 5.0
+MAX_OPPORTUNITY_TOP10_PCT = 50.0
+MIN_DRAIN_BASELINE_USD = 2_000.0
+FLOW_FULL_CONFIDENCE_TX = 30
+
+
 @dataclass
 class PoolMetrics:
     reserve_usd: float
@@ -40,6 +65,7 @@ class PoolMetrics:
     buys_h1: int = 0
     sells_h1: int = 0
     pool_age_minutes: float = 0.0
+    dex_id: str = ""
 
 
 @dataclass
@@ -93,7 +119,17 @@ def flow_score(m: PoolMetrics) -> tuple[float, list[str]]:
     ratio = buys / total_tx
     # ratio 0.40 -> 0, 0.50 -> 12.5, 0.65 -> ~20, >=0.75 -> 25
     score = 25.0 * _clamp((ratio - 0.40) / 0.35)
-    reasons.append(f"buy ratio {ratio:.2f} ({buys} buys / {sells} sells) -> flow {score:.1f}/25")
+    # Small-sample guard: a buy ratio from a handful of transactions is
+    # noise, not flow. Scale confidence in until 30 transactions.
+    confidence = min(1.0, total_tx / FLOW_FULL_CONFIDENCE_TX)
+    if confidence < 1.0:
+        score *= confidence
+        reasons.append(
+            f"buy ratio {ratio:.2f} ({buys} buys / {sells} sells) -> flow {score:.1f}/25 "
+            f"(small-sample confidence x{confidence:.2f} at {total_tx} tx)"
+        )
+    else:
+        reasons.append(f"buy ratio {ratio:.2f} ({buys} buys / {sells} sells) -> flow {score:.1f}/25")
     # Wash-trading guard: hourly volume many times the reserve is not organic.
     if m.reserve_usd > 0:
         turnover = m.volume_h1_usd / m.reserve_usd
@@ -195,8 +231,11 @@ def evaluate(m: PoolMetrics, s: SafetyChecks, t: Tradability) -> ScoreResult:
     reasons = r1 + r2 + r3 + r4
 
     # Drain rule first: a tracked pool losing >30% of its reserve in 15
-    # minutes is a risk alert regardless of the composite score.
-    if m.reserve_usd_15m_ago and m.reserve_usd_15m_ago > 0:
+    # minutes is a risk alert regardless of the composite score. The
+    # baseline must be material (>= $2,000) so tiny-pool noise cannot
+    # fire it; freshness of the baseline sample is enforced by the
+    # caller (storage.reserve_baseline only returns 10-20 minute samples).
+    if m.reserve_usd_15m_ago and m.reserve_usd_15m_ago >= MIN_DRAIN_BASELINE_USD:
         drop = 1.0 - (m.reserve_usd / m.reserve_usd_15m_ago)
         if drop > 0.30:
             flags.append("LIQUIDITY_DRAIN")
@@ -209,14 +248,52 @@ def evaluate(m: PoolMetrics, s: SafetyChecks, t: Tradability) -> ScoreResult:
 
     authorities_safe = (s.mint_authority_revoked is True) and (s.freeze_authority_revoked is True)
 
-    if total >= 75 and authorities_safe and t.sell_route_exists is True:
+    tx_h1 = m.buys_h1 + m.sells_h1
+    if tx_h1 == 0:
+        tx_h1 = m.buys_m15 + m.sells_m15
+
+    opportunity_gates: list[tuple[bool, str, str]] = [
+        (authorities_safe, "AUTHORITIES_NOT_REVOKED", "mint/freeze authority not both revoked"),
+        (t.sell_route_exists is True, "NO_SELL_ROUTE", "no confirmed sell route"),
+        (m.pool_age_minutes >= MIN_OPPORTUNITY_AGE_MINUTES, "YOUNG_POOL",
+         f"pool age {m.pool_age_minutes:.1f}m < {MIN_OPPORTUNITY_AGE_MINUTES:.0f}m observation window"),
+        (tx_h1 >= MIN_OPPORTUNITY_TX, "THIN_FLOW", f"only {tx_h1} transactions in window"),
+        (t.buy_price_impact_pct is not None and t.buy_price_impact_pct <= MAX_OPPORTUNITY_IMPACT_PCT,
+         "HIGH_BUY_IMPACT", f"buy price impact {t.buy_price_impact_pct}% exceeds {MAX_OPPORTUNITY_IMPACT_PCT:.0f}%"),
+        (t.sell_price_impact_pct is not None and t.sell_price_impact_pct <= MAX_OPPORTUNITY_IMPACT_PCT,
+         "HIGH_SELL_IMPACT", f"sell price impact {t.sell_price_impact_pct}% exceeds {MAX_OPPORTUNITY_IMPACT_PCT:.0f}%"),
+        (s.top10_holder_pct is not None and s.top10_holder_pct <= MAX_OPPORTUNITY_TOP10_PCT,
+         "HOLDER_CONCENTRATION_HIGH", f"top-10 holder share {s.top10_holder_pct}% exceeds {MAX_OPPORTUNITY_TOP10_PCT:.0f}%"),
+    ]
+    failed_gates = [(flag, why) for ok, flag, why in opportunity_gates if not ok]
+
+    if total >= 75 and not failed_gates:
         decision = Decision.ALERT_OPPORTUNITY
     elif total >= 50 and t.sell_route_exists is False:
-        decision = Decision.ALERT_RISK  # attractive-looking but unsellable
+        # Attractive-looking but unsellable. On bonding-curve DEXes a
+        # missing Jupiter route is normal before graduation, so it only
+        # becomes a honeypot risk when holders are also concentrated.
+        bonding = m.dex_id in BONDING_CURVE_DEXES
+        concentrated = s.top10_holder_pct is not None and s.top10_holder_pct > 40.0
+        if bonding and not concentrated:
+            decision = Decision.WATCHLIST
+            if "BONDING_CURVE_NO_JUPITER_SELL_ROUTE" not in flags:
+                flags.append("BONDING_CURVE_NO_JUPITER_SELL_ROUTE")
+            reasons.append("no Jupiter sell route yet on bonding-curve DEX; observing until graduation")
+        else:
+            decision = Decision.ALERT_RISK
+    elif total >= 75 and failed_gates:
+        decision = Decision.WATCHLIST
     elif total >= 50:
         decision = Decision.WATCHLIST
     else:
         decision = Decision.IGNORE
+
+    if decision is Decision.WATCHLIST and total >= 50:
+        for flag, why in failed_gates:
+            if flag not in flags:
+                flags.append(flag)
+            reasons.append(f"opportunity gate held: {why}")
 
     return ScoreResult(
         total,

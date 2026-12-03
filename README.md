@@ -14,18 +14,29 @@ Built for the Long Tail hackathon (CoinGecko API × Superteam), AI Agents track.
 
 Research → Monitor → Decide → Act
 
-1. **Research** — polls CoinGecko onchain `new_pools` and `trending_pools`
-   for Solana every 2 minutes; filters by liquidity and pool age; stores the
-   raw JSON snapshot before any scoring.
-2. **Monitor** — re-checks watchlisted pools every minute (pool detail +
-   1-minute OHLCV) and tracks liquidity deltas and buy/sell flow.
+1. **Research** — polls CoinGecko onchain `new_pools`, `trending_pools`,
+   and the `megafilter` endpoint for Solana every 2 minutes; filters by
+   liquidity and pool age; stores the raw JSON snapshot before any scoring.
+   Young pools below the liquidity gate enter a nursery and are promoted
+   once their reserve crosses it.
+2. **Monitor** — re-checks tracked pools (watchlist, nursery, and pools
+   already alerted as opportunities) with pool-detail calls and stored
+   reserve samples, so liquidity deltas and buy/sell flow are measured
+   from real history.
 3. **Decide** — deterministic 0–100 score: liquidity & depth (25),
-   buy/sell flow & organic volume (25), Solana on-chain safety — mint/freeze
-   authority and top-10 holder concentration (30), Jupiter tradability
-   including a reversed token→SOL sellability quote (20).
-   `ALERT_OPPORTUNITY` requires score ≥ 75 **and** both authorities revoked;
-   a >30% liquidity drop in 15 minutes or a missing sell route raises
-   `ALERT_RISK`.
+   buy/sell flow & organic volume (25, scaled by transaction-count
+   confidence), Solana on-chain safety — mint/freeze authority and top-10
+   holder concentration (30), Jupiter tradability including a reversed
+   token→SOL sellability quote (20).
+   `ALERT_OPPORTUNITY` requires score ≥ 75 **and** both authorities
+   revoked, pool age ≥ 10 minutes, ≥ 10 hourly transactions, buy and sell
+   price impact each known and ≤ 5%, and top-10 holder share ≤ 50%.
+   A >30% reserve drop against a baseline sampled 10–20 minutes earlier
+   raises `ALERT_RISK`, unless the same token's liquidity moved to a
+   successor pool (bonding-curve migration), which is tracked instead of
+   alerted. A definitively missing sell route raises `ALERT_RISK` as a
+   honeypot signal, except on bonding-curve DEXes where it is expected
+   before graduation unless holders are also concentrated.
 4. **Act** — sends a structured Telegram alert with per-number sources,
    publishes the decision to the live dashboard, and writes
    `pool | score | decision | sha256(snapshot)` to the Solana Devnet Memo
@@ -34,9 +45,12 @@ Research → Monitor → Decide → Act
 ## Role of the CoinGecko API
 
 CoinGecko is the agent's only market-data source (Analyst plan):
-`/onchain/networks/solana/new_pools`, `/trending_pools`, `/pools/{address}`,
-`/tokens/{address}`, `/pools/{address}/ohlcv/minute`, and `/simple/price`.
-Screens that show this data carry the "Data by Coingecko API" attribution.
+`/onchain/networks/solana/new_pools`, `/trending_pools`, `/pools/megafilter`,
+`/pools/{address}`, and `/tokens/{address}/pools` (the token-pools call
+distinguishes a bonding-curve migration from a liquidity drain). The
+client also wraps `/tokens/{address}`, `/pools/{address}/ohlcv/minute`,
+and `/simple/price`. Screens that show this data carry the
+"Data by Coingecko API" attribution.
 
 ## Role of Solana
 
@@ -69,6 +83,36 @@ normal browser); afterwards `tools/devnet_pow.py` can refill it through
 the public proof-of-work faucet program. Memo receipts are optional: if
 the wallet is empty, alerts still go out and the receipt is skipped.
 
+## Evaluation
+
+The agent is evaluated against pre-registered gates instead of
+hand-picked examples. `tools/evaluate_gate.py` labels every unique
+`ALERT_OPPORTUNITY` pool by what its reserve did after the first alert
+(survived, drained, migrated, declined, or censored for lack of
+follow-up data), audits every drain alert for baseline freshness and
+bonding-curve migration, and checks five criteria: censored share
+under 30%, at least 10 labelled pools, precision at least 50%, zero
+stale-baseline drain alerts, and migration-false drains under 50%.
+
+- Preliminary gate, 3 Dec 2026: **FAIL (2/5)** — precision 66.7% on
+  only 6 labelled pools, 82.9% of opportunity pools censored because
+  alerted pools were not tracked afterwards, and 5 drain alerts fired
+  from stale baselines after an agent outage. Full report and the
+  fixes applied the same day: [docs/evaluation-2026-12-03.md](docs/evaluation-2026-12-03.md).
+- Gates on 4 Dec and 7 Dec 2026 re-run the same criteria on post-fix
+  decisions (`--since 2026-12-03T04:09:00+00:00`).
+
+## What was built since 1 Dec 2026
+
+Everything in this repository: the CoinGecko client with rate limiting
+and raw-snapshot storage, the Solana verifier (RPC safety checks,
+Jupiter buy/sell probes, Devnet memo receipts), the deterministic
+scoring engine, the Research → Monitor → Decide → Act agent loop with
+nursery promotion and migration-aware drain detection, the Telegram
+notifier, the FastAPI audit dashboard, the evaluation-gate tooling,
+and 32 tests including a pre-push secret scan. The agent runs 24/7
+under systemd and has been collecting live decisions since 2 Dec 2026.
+
 ## Layout
 
 - `src/coingecko_client.py` — Analyst API client, rate limiter, raw snapshots
@@ -78,3 +122,5 @@ the wallet is empty, alerts still go out and the receipt is skipped.
 - `src/notifier.py` — Telegram alert formatting and delivery
 - `src/dashboard.py` — FastAPI live audit dashboard
 - `src/storage.py` — SQLite snapshots, watchlist, decisions
+- `tools/evaluate_gate.py` — read-only evaluation-gate analysis (precision,
+  drain audit, call budget) against pre-registered criteria

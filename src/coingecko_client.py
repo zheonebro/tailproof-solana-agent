@@ -120,6 +120,14 @@ class CoinGeckoClient:
     async def token_detail(self, network: str, address: str) -> FetchResult:
         return await self._get(f"/onchain/networks/{network}/tokens/{address}")
 
+    async def token_pools(self, network: str, token_address: str) -> FetchResult:
+        """All pools for one token; used to tell a bonding-curve
+        migration (liquidity moved to a successor pool) from a drain."""
+        return await self._get(
+            f"/onchain/networks/{network}/tokens/{token_address}/pools",
+            {"include": "base_token,quote_token,dex"},
+        )
+
     async def pool_ohlcv_minute(self, network: str, address: str, limit: int = 60) -> FetchResult:
         return await self._get(
             f"/onchain/networks/{network}/pools/{address}/ohlcv/minute",

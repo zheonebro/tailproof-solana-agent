@@ -55,6 +55,13 @@ class FakeClient:
         return FetchResult(f"/onchain/networks/solana/pools/{address}", now,
                            {"data": _pool_item(address, self.detail_reserve)})
 
+    async def token_pools(self, network, token_address):
+        now = datetime.now(timezone.utc).isoformat()
+        data = [_pool_item("PoolSuccessor999", 21_000)] if self.successor_reserve else []
+        return FetchResult(f"/onchain/networks/solana/tokens/{token_address}/pools", now, {"data": data})
+
+    successor_reserve = 0
+
     async def aclose(self):
         pass
 
@@ -135,7 +142,9 @@ def test_monitor_promotes_nursery_pool_over_threshold(tmp_path):
     assert len(outcomes) == 1
     assert outcomes[0]["pool"] == "PoolThin222"
     entries = {e["pool_address"]: e for e in store.watch_all()}
-    assert entries["PoolThin222"]["kind"] == "watch"
+    # Promoted over the threshold and immediately alerted as an
+    # opportunity, so it is tracked with opportunity priority.
+    assert entries["PoolThin222"]["kind"] == "opp"
 
 
 def test_monitor_drops_nursery_pool_below_floor(tmp_path):
@@ -145,3 +154,56 @@ def test_monitor_drops_nursery_pool_below_floor(tmp_path):
     outcomes = asyncio.run(agent.monitor_cycle())
     assert outcomes == []
     assert store.watch_all() == []
+
+
+def test_opportunity_pool_enters_tracking(tmp_path):
+    agent, store, notifier = _agent(tmp_path)
+    asyncio.run(agent.research_cycle())
+    entries = {e["pool_address"]: e for e in store.watch_all()}
+    assert entries["PoolStrong111"]["kind"] == "opp"
+
+
+def test_drain_removes_pool_from_tracking(tmp_path):
+    agent, store, notifier = _agent(tmp_path, detail_reserve=30_000)
+    past = (datetime.now(timezone.utc) - timedelta(minutes=16)).isoformat()
+    store.watch_add("PoolStrong111", 50_000, past)
+    store.add_reserve_sample("PoolStrong111", past, 50_000)
+    outcomes = asyncio.run(agent.monitor_cycle())
+    assert outcomes[0]["decision"] == "ALERT_RISK"
+    assert store.watch_all() == []
+
+
+def test_stale_baseline_dead_pool_retires_without_drain_alert(tmp_path):
+    agent, store, notifier = _agent(tmp_path, detail_reserve=0)
+    old = (datetime.now(timezone.utc) - timedelta(hours=12)).isoformat()
+    store.watch_add("PoolStrong111", 50_000, old)
+    store.add_reserve_sample("PoolStrong111", old, 50_000)
+    outcomes = asyncio.run(agent.monitor_cycle())
+    assert outcomes[0]["decision"] == "IGNORE"
+    assert "STALE_BASELINE_DEAD_POOL" in outcomes[0]["flags"]
+    assert notifier.sent == []
+    assert store.watch_all() == []
+
+
+def test_migration_moves_tracking_to_successor(tmp_path):
+    agent, store, notifier = _agent(tmp_path, detail_reserve=0)
+    agent.client.successor_reserve = 21_000
+    past = (datetime.now(timezone.utc) - timedelta(minutes=16)).isoformat()
+    store.watch_add("PoolStrong111", 50_000, past)
+    store.add_reserve_sample("PoolStrong111", past, 50_000)
+    outcomes = asyncio.run(agent.monitor_cycle())
+    assert outcomes[0]["decision"] == "WATCHLIST"
+    assert "POOL_MIGRATED" in outcomes[0]["flags"]
+    entries = {e["pool_address"]: e for e in store.watch_all()}
+    assert "PoolStrong111" not in entries
+    assert entries["PoolSuccessor999"]["kind"] == "watch"
+    assert notifier.sent == []
+
+
+def test_reserve_baseline_requires_fresh_sample(tmp_path):
+    store = Store(str(tmp_path / "test.db"))
+    now = datetime.now(timezone.utc)
+    store.add_reserve_sample("PoolX", (now - timedelta(hours=12)).isoformat(), 50_000)
+    assert store.reserve_baseline("PoolX", now.isoformat()) is None
+    store.add_reserve_sample("PoolX", (now - timedelta(minutes=14)).isoformat(), 49_000)
+    assert store.reserve_baseline("PoolX", now.isoformat()) == 49_000

@@ -78,3 +78,54 @@ def test_thin_pool_is_ignored():
 def test_sell_heavy_flow_scores_low():
     result = evaluate(good_pool(buys_h1=40, sells_h1=200), safe(), tradable())
     assert result.components["flow"] < 5
+
+
+def test_young_pool_is_held_at_watchlist():
+    result = evaluate(good_pool(pool_age_minutes=2.0), safe(), tradable())
+    assert result.decision is Decision.WATCHLIST
+    assert "YOUNG_POOL" in result.flags
+
+
+def test_thin_flow_is_held_at_watchlist():
+    result = evaluate(good_pool(buys_h1=3, sells_h1=0, buys_m15=3, sells_m15=0), safe(), tradable())
+    assert result.decision is Decision.WATCHLIST
+    assert "THIN_FLOW" in result.flags
+
+
+def test_high_buy_impact_blocks_opportunity():
+    t = Tradability(buy_price_impact_pct=87.97, sell_route_exists=True, sell_price_impact_pct=0.86)
+    result = evaluate(good_pool(), safe(), t)
+    assert result.decision is Decision.WATCHLIST
+    assert "HIGH_BUY_IMPACT" in result.flags
+
+
+def test_unknown_sell_impact_blocks_opportunity():
+    t = Tradability(buy_price_impact_pct=0.5, sell_route_exists=True, sell_price_impact_pct=None)
+    result = evaluate(good_pool(), safe(), t)
+    assert result.decision is Decision.WATCHLIST
+    assert "HIGH_SELL_IMPACT" in result.flags
+
+
+def test_flow_small_sample_confidence_scaling():
+    few = evaluate(good_pool(buys_h1=5, sells_h1=0, buys_m15=5, sells_m15=0), safe(), tradable())
+    many = evaluate(good_pool(buys_h1=500, sells_h1=0, buys_m15=50, sells_m15=0), safe(), tradable())
+    assert few.components["flow"] < many.components["flow"]
+
+
+def test_bonding_curve_no_sell_route_is_watchlist_when_dispersed():
+    t = Tradability(buy_price_impact_pct=0.4, sell_route_exists=False, sell_price_impact_pct=None)
+    result = evaluate(good_pool(dex_id="meteora-dbc"), safe(), t)
+    assert result.decision is Decision.WATCHLIST
+    assert "BONDING_CURVE_NO_JUPITER_SELL_ROUTE" in result.flags
+
+
+def test_bonding_curve_no_sell_route_is_risk_when_concentrated():
+    s = SafetyChecks(mint_authority_revoked=True, freeze_authority_revoked=True, top10_holder_pct=49.0)
+    t = Tradability(buy_price_impact_pct=0.4, sell_route_exists=False, sell_price_impact_pct=None)
+    result = evaluate(good_pool(dex_id="pump-fun"), s, t)
+    assert result.decision is Decision.ALERT_RISK
+
+
+def test_small_baseline_cannot_fire_drain():
+    result = evaluate(good_pool(reserve_usd=400, reserve_usd_15m_ago=900), safe(), tradable())
+    assert "LIQUIDITY_DRAIN" not in result.flags

@@ -21,8 +21,14 @@ MIN_RESERVE_USD = 5_000
 NURSERY_MIN_RESERVE_USD = 1_000
 NURSERY_DROP_RESERVE_USD = 500
 MAX_POOL_AGE_MINUTES = 24 * 60
-WATCHLIST_CAP = 20
+# Tracked pools get a full evaluation each monitor cycle. Opportunity
+# pools are tracked too (kind "opp"): an alert the agent never looks at
+# again cannot be checked for drains and cannot be scored for
+# precision. Watchlist pools yield their slot to opportunity pools.
+TRACKED_CAP = 30
 NURSERY_CAP = 30
+NURSERY_CHECK_EVERY = 3  # nursery pools are reserve-checked every 3rd cycle
+MIGRATION_MIN_SUCCESSOR_RESERVE_USD = 500
 ALERT_COOLDOWN = timedelta(minutes=30)
 RESEARCH_INTERVAL_S = 120
 MONITOR_INTERVAL_S = 60
@@ -42,6 +48,7 @@ def _metrics_from(pool: dict, reserve_15m_ago: float | None) -> PoolMetrics:
         buys_h1=pool["buys_h1"],
         sells_h1=pool["sells_h1"],
         pool_age_minutes=pool["pool_age_minutes"],
+        dex_id=pool.get("dex_id", ""),
     )
 
 
@@ -59,6 +66,7 @@ class Agent:
         self.notifier = notifier or TelegramNotifier(
             cfg.telegram_bot_token, cfg.telegram_chat_id, helper_path=cfg.telegram_helper_path
         )
+        self._monitor_cycles = 0
 
     async def aclose(self) -> None:
         await self.client.aclose()
@@ -105,14 +113,77 @@ class Agent:
                                              result.fetched_at, kind="nursery")
         return evaluated
 
+    def _track(self, address: str, reserve_usd: float, at: str, kind: str) -> None:
+        """Add a pool to tracked monitoring within TRACKED_CAP.
+
+        Opportunity pools evict the longest-tracked watchlist pool;
+        watchlist pools only enter when a slot is free or another
+        watchlist pool can yield. Already-tracked pools just refresh.
+        """
+        tracked = self.store.watch_count("watch") + self.store.watch_count("opp")
+        existing = {e["pool_address"]: e["kind"] for e in self.store.watch_all()}
+        if existing.get(address) == "opp" and kind == "watch":
+            kind = "opp"  # an alerted pool keeps its tracking priority
+        if address not in existing and tracked >= TRACKED_CAP:
+            evicted = self.store.watch_evict_oldest("watch")
+            if evicted is None:
+                if kind != "opp":
+                    return  # watchlist pools never evict opportunity pools
+                self.store.watch_evict_oldest("opp")
+        self.store.watch_add(address, reserve_usd, at, kind=kind)
+
+    async def _check_migration(self, pool: dict) -> dict | None:
+        """When a pool's reserve collapses, look for a successor pool
+        holding the same token's liquidity. Bonding-curve pools report
+        reserve 0 after graduation while trading continues elsewhere;
+        that is a migration, not a drain. Returns the successor pool
+        dict when one holds at least the minimum reserve, else None.
+        """
+        mint = pool.get("base_mint")
+        if not mint:
+            return None
+        # Local knowledge first: a sibling already discovered by research
+        # with a reserve sample from the last hour.
+        for sibling in self.store.sibling_pools(mint, pool["address"]):
+            latest = self.store.latest_reserve(sibling["address"])
+            if not latest or latest[1] < MIGRATION_MIN_SUCCESSOR_RESERVE_USD:
+                continue
+            age_minutes = (_now() - datetime.fromisoformat(latest[0])).total_seconds() / 60.0
+            if age_minutes <= 60:
+                return {"address": sibling["address"], "reserve_in_usd": latest[1],
+                        "dex_id": sibling["dex_id"]}
+        try:
+            result = await self.client.token_pools("solana", mint)
+        except Exception as exc:
+            print(f"[tailproof] migration check failed for {pool['address']}: {exc}")
+            return None
+        self.store.save_snapshot(result.fetched_at, result.endpoint, pool["address"], result.raw)
+        best: dict | None = None
+        for item in result.raw.get("data", []) or []:
+            candidate = parse_pool(item, result.fetched_at)
+            if not candidate["address"] or candidate["address"] == pool["address"]:
+                continue
+            self.store.upsert_pool(candidate, result.fetched_at)
+            self.store.add_reserve_sample(candidate["address"], result.fetched_at,
+                                          candidate["reserve_in_usd"])
+            if candidate["reserve_in_usd"] >= MIGRATION_MIN_SUCCESSOR_RESERVE_USD:
+                if best is None or candidate["reserve_in_usd"] > best["reserve_in_usd"]:
+                    best = candidate
+        return best
+
     async def monitor_cycle(self) -> list[dict]:
-        """Re-check watchlisted pools; the 15-minute reserve baseline comes
-        from stored samples so drain detection uses real history. Nursery
-        pools are only reserve-checked (cheap) until they cross the reserve
-        threshold, then promoted and fully evaluated."""
+        """Re-check tracked pools; the 15-minute reserve baseline comes
+        from stored samples so drain detection uses real history, and
+        only samples taken 10-20 minutes ago count as a baseline.
+        Nursery pools are reserve-checked every few cycles until they
+        cross the reserve threshold, then promoted and fully evaluated.
+        Pools older than the 24-hour scope leave tracking."""
+        self._monitor_cycles += 1
         outcomes: list[dict] = []
         for entry in self.store.watch_all():
             address = entry["pool_address"]
+            if entry.get("kind") == "nursery" and self._monitor_cycles % NURSERY_CHECK_EVERY != 1:
+                continue
             try:
                 result = await self.client.pool_detail("solana", address)
             except Exception as exc:  # one failing pool must not starve the cycle
@@ -125,17 +196,35 @@ class Agent:
             pool = parse_pool(data, result.fetched_at)
             self.store.upsert_pool(pool, result.fetched_at)
             self.store.add_reserve_sample(address, result.fetched_at, pool["reserve_in_usd"])
+            if pool["pool_age_minutes"] > MAX_POOL_AGE_MINUTES:
+                self.store.watch_remove(address)
+                continue
             if entry.get("kind") == "nursery":
-                if pool["reserve_in_usd"] >= MIN_RESERVE_USD and pool["pool_age_minutes"] <= MAX_POOL_AGE_MINUTES:
-                    self.store.watch_add(address, pool["reserve_in_usd"], result.fetched_at, kind="watch")
-                elif pool["pool_age_minutes"] > MAX_POOL_AGE_MINUTES or pool["reserve_in_usd"] < NURSERY_DROP_RESERVE_USD:
+                if pool["reserve_in_usd"] >= MIN_RESERVE_USD:
+                    self._track(address, pool["reserve_in_usd"], result.fetched_at, kind="watch")
+                elif pool["reserve_in_usd"] < NURSERY_DROP_RESERVE_USD:
                     self.store.watch_remove(address)
                     continue
                 else:
                     self.store.watch_add(address, pool["reserve_in_usd"], result.fetched_at, kind="nursery")
                     continue
-            target = (datetime.fromisoformat(result.fetched_at) - timedelta(minutes=15)).isoformat()
-            reserve_15m = self.store.reserve_near(address, target)
+            reserve_15m = self.store.reserve_baseline(address, result.fetched_at)
+            # A collapsed pool with no fresh baseline (for example the
+            # first cycle after an outage) is dead weight, not a fresh
+            # 15-minute drain: retire it quietly with an auditable
+            # IGNORE decision instead of a misleading risk alert.
+            if reserve_15m is None and pool["reserve_in_usd"] < NURSERY_DROP_RESERVE_USD:
+                outcome = await self._record_retired(pool, result.fetched_at, snapshot_id)
+                outcomes.append(outcome)
+                continue
+            # Reserve collapse with a fresh baseline: migration or drain?
+            if reserve_15m and reserve_15m >= 2_000 and pool["reserve_in_usd"] < 0.7 * reserve_15m:
+                successor = await self._check_migration(pool)
+                if successor is not None:
+                    outcome = await self._record_migration(
+                        pool, successor, result.fetched_at, snapshot_id, result.raw)
+                    outcomes.append(outcome)
+                    continue
             try:
                 outcome = await self._evaluate_and_act(pool, result.fetched_at, snapshot_id, result.raw, reserve_15m)
             except Exception as exc:  # isolate per-pool failures
@@ -143,6 +232,40 @@ class Agent:
                 continue
             outcomes.append(outcome)
         return outcomes
+
+    async def _record_retired(self, pool: dict, fetched_at: str, snapshot_id: int) -> dict:
+        from .scoring import ScoreResult
+
+        result = ScoreResult(
+            0.0, {"liquidity": 0.0, "flow": 0.0, "safety": 0.0, "tradability": 0.0},
+            Decision.IGNORE, ["STALE_BASELINE_DEAD_POOL"],
+            [f"reserve ${pool['reserve_in_usd']:,.0f} with no fresh 15m baseline; retired without a drain claim"],
+        )
+        decision_id = self.store.save_decision(_now().isoformat(), pool["address"], result, snapshot_id, None)
+        self.store.watch_remove(pool["address"])
+        return {"pool": pool["address"], "score": 0.0, "decision": Decision.IGNORE.value,
+                "flags": result.flags, "alert_sent": False, "memo_signature": None,
+                "decision_id": decision_id}
+
+    async def _record_migration(self, pool: dict, successor: dict, fetched_at: str,
+                                snapshot_id: int, raw_snapshot: dict) -> dict:
+        metrics = _metrics_from(pool, None)
+        safety = await self.verifier.safety(pool["base_mint"]) if pool["base_mint"] else _unknown_safety()
+        tradability = await self.verifier.tradability(pool["base_mint"]) if pool["base_mint"] else _unknown_tradability()
+        result = evaluate(metrics, safety, tradability)
+        result.decision = Decision.WATCHLIST
+        if "POOL_MIGRATED" not in result.flags:
+            result.flags.append("POOL_MIGRATED")
+        result.reasons.append(
+            f"reserve moved to successor pool {successor['address']} "
+            f"({successor.get('dex_id', '')}, ${successor['reserve_in_usd']:,.0f}); migration, not a drain"
+        )
+        decision_id = self.store.save_decision(_now().isoformat(), pool["address"], result, snapshot_id, None)
+        self.store.watch_remove(pool["address"])
+        self._track(successor["address"], successor["reserve_in_usd"], fetched_at, kind="watch")
+        return {"pool": pool["address"], "score": result.total, "decision": result.decision.value,
+                "flags": result.flags, "alert_sent": False, "memo_signature": None,
+                "decision_id": decision_id}
 
     async def _evaluate_and_act(self, pool: dict, fetched_at: str, snapshot_id: int,
                                 raw_snapshot: dict, reserve_15m_ago: float | None = None) -> dict:
@@ -164,9 +287,17 @@ class Agent:
                 alert_sent = await self.notifier.send(text)
                 if alert_sent:
                     self.store.record_alert(pool["address"], result.decision.value, decided_at)
+            if result.decision is Decision.ALERT_OPPORTUNITY:
+                # Keep watching alerted pools: drain detection and
+                # precision measurement both need the follow-up data.
+                self._track(pool["address"], pool["reserve_in_usd"], decided_at, kind="opp")
+            else:
+                # A drained or unsellable pool is terminal. Leaving it
+                # tracked would repeat the same risk decision every
+                # cycle and waste monitor budget on a dead pool.
+                self.store.watch_remove(pool["address"])
         elif result.decision is Decision.WATCHLIST:
-            if self.store.watch_count("watch") < WATCHLIST_CAP:
-                self.store.watch_add(pool["address"], pool["reserve_in_usd"], decided_at, kind="watch")
+            self._track(pool["address"], pool["reserve_in_usd"], decided_at, kind="watch")
         elif result.decision is Decision.IGNORE:
             self.store.watch_remove(pool["address"])
 
