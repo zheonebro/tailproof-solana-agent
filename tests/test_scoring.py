@@ -126,6 +126,20 @@ def test_bonding_curve_no_sell_route_is_risk_when_concentrated():
     assert result.decision is Decision.ALERT_RISK
 
 
+def test_pool_under_30_minutes_is_held_at_watchlist():
+    # 3 Dec evening measurement: pools alerted at 10-12m drained 4 of 9.
+    result = evaluate(good_pool(pool_age_minutes=20.0), safe(), tradable())
+    assert result.decision is Decision.WATCHLIST
+    assert "YOUNG_POOL" in result.flags
+
+
+def test_bags_fm_no_sell_route_is_watchlist_when_dispersed():
+    t = Tradability(buy_price_impact_pct=0.4, sell_route_exists=False, sell_price_impact_pct=None)
+    result = evaluate(good_pool(dex_id="bags-fm"), safe(), t)
+    assert result.decision is Decision.WATCHLIST
+    assert "BONDING_CURVE_NO_JUPITER_SELL_ROUTE" in result.flags
+
+
 def test_small_baseline_cannot_fire_drain():
     result = evaluate(good_pool(reserve_usd=400, reserve_usd_15m_ago=900), safe(), tradable())
     assert "LIQUIDITY_DRAIN" not in result.flags

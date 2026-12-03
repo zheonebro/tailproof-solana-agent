@@ -46,8 +46,12 @@ class Decision(str, Enum):
     IGNORE = "IGNORE"
 
 
-BONDING_CURVE_DEXES = {"meteora-dbc", "pump-fun", "raydium-launchlab"}
-MIN_OPPORTUNITY_AGE_MINUTES = 10.0
+BONDING_CURVE_DEXES = {"meteora-dbc", "pump-fun", "raydium-launchlab", "bags-fm"}
+# Raised 10 -> 30 on 3 Dec 2026 evening: in the first post-fix labelled
+# sample, opportunity pools alerted at age 10-12m drained 4 of 9 times,
+# while pools alerted after 80m survived 6 of 6. Young pools stay on the
+# watchlist and can still alert at 30m with more evidence.
+MIN_OPPORTUNITY_AGE_MINUTES = 30.0
 MIN_OPPORTUNITY_TX = 10
 MAX_OPPORTUNITY_IMPACT_PCT = 5.0
 MAX_OPPORTUNITY_TOP10_PCT = 50.0

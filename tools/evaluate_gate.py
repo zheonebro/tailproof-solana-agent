@@ -31,7 +31,17 @@ import sqlite3
 import sys
 from datetime import datetime, timedelta, timezone
 
-BONDING_DEXES = {"meteora-dbc", "pump-fun", "raydium-launchlab"}
+BONDING_DEXES = {"meteora-dbc", "pump-fun", "raydium-launchlab", "bags-fm"}
+
+
+def baseline_sample(samples: list, t0: datetime):
+    """Mirror storage.reserve_baseline: sample 10-20m before t0, closest to 15m."""
+    target = t0 - timedelta(minutes=15)
+    window = [(t, v) for t, v in samples
+              if t0 - timedelta(minutes=20) <= t <= t0 - timedelta(minutes=10)]
+    if not window:
+        return None
+    return min(window, key=lambda tv: abs((tv[0] - target).total_seconds()))
 
 
 def dt(s: str) -> datetime:
@@ -233,9 +243,11 @@ def main() -> int:
     w("")
     w("## ALERT_RISK drain audit")
     w("")
-    w("Baseline age recomputed from stored samples: the sample the pre-fix logic would "
-      "have used (latest at or before alert-15m). Fresh = 10-20 minutes old. A successor "
-      "pool for the same token reclassifies a bonding-curve reserve collapse as migration.")
+    w("Baseline age recomputed from stored samples with the same rule the agent "
+      "uses (storage.reserve_baseline): a sample 10-20 minutes old, closest to "
+      "15 minutes. A drain with no sample in that window could not have fired "
+      "from a fresh baseline and counts as stale. A successor pool for the same "
+      "token reclassifies a bonding-curve reserve collapse as migration.")
     w("")
     w("| First drain (UTC) | Pool | DEX | Baseline age m | Drop % | Successor | Classification |")
     w("|---|---|---|---:|---:|---|---|")
@@ -247,10 +259,9 @@ def main() -> int:
     for addr, r in sorted(drain_first.items(), key=lambda kv: kv[1]["decided_at"]):
         t0 = dt(r["decided_at"])
         d = parse_reasons(r["reasons_json"])
-        target = t0 - timedelta(minutes=15)
-        cand = [(t, v) for t, v in samples.get(addr, []) if t <= target]
-        baseline_age = round((t0 - cand[-1][0]).total_seconds() / 60, 1) if cand else None
-        fresh = baseline_age is not None and 10 <= baseline_age <= 20
+        cand = baseline_sample(samples.get(addr, []), t0)
+        baseline_age = round((t0 - cand[0]).total_seconds() / 60, 1) if cand else None
+        fresh = cand is not None
         succ_exists, _ = successor_alive(addr, t0 - timedelta(hours=1))
         pool = pools.get(addr, {})
         if not fresh:

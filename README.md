@@ -29,8 +29,11 @@ Research → Monitor → Decide → Act
    holder concentration (30), Jupiter tradability including a reversed
    token→SOL sellability quote (20).
    `ALERT_OPPORTUNITY` requires score ≥ 75 **and** both authorities
-   revoked, pool age ≥ 10 minutes, ≥ 10 hourly transactions, buy and sell
+   revoked, pool age ≥ 30 minutes, ≥ 10 hourly transactions, buy and sell
    price impact each known and ≤ 5%, and top-10 holder share ≤ 50%.
+   The age gate was raised from 10 to 30 minutes on 3 Dec 2026 after
+   measurement showed pools alerted at 10–12 minutes drained 4 of 9
+   times, while pools alerted after 80 minutes survived 6 of 6.
    A >30% reserve drop against a baseline sampled 10–20 minutes earlier
    raises `ALERT_RISK`, unless the same token's liquidity moved to a
    successor pool (bonding-curve migration), which is tracked instead of
@@ -99,6 +102,12 @@ stale-baseline drain alerts, and migration-false drains under 50%.
   alerted pools were not tracked afterwards, and 5 drain alerts fired
   from stale baselines after an agent outage. Full report and the
   fixes applied the same day: [docs/evaluation-2026-12-03.md](docs/evaluation-2026-12-03.md).
+- Interim post-fix check, 3 Dec 2026 evening: **PASS (5/5)** on
+  1 hour 45 minutes of post-fix data plus restart samples — precision
+  57.9% on 19 labelled pools, censored share 5.0%, zero stale-baseline
+  drain alerts, 13 confirmed drains and 1 unconfirmed bonding-curve
+  drain. The four drained opportunity pools were all alerted at age
+  10–12 minutes, which is why the age gate rose to 30 minutes.
 - Gates on 4 Dec and 7 Dec 2026 re-run the same criteria on post-fix
   decisions (`--since 2026-12-03T04:09:00+00:00`).
 
