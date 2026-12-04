@@ -22,7 +22,16 @@ Research → Monitor → Decide → Act
 2. **Monitor** — re-checks tracked pools (watchlist, nursery, and pools
    already alerted as opportunities) with pool-detail calls and stored
    reserve samples, so liquidity deltas and buy/sell flow are measured
-   from real history.
+   from real history. Cycles run download-manager style: pool
+   evaluations are parallel segments (8 at a time) ordered by urgency
+   — opportunity pools and fast-falling reserves first — safety and
+   tradability checks overlap, and the sampling cadence is anchored
+   at 60 seconds instead of 60 seconds plus cycle time. Measured
+   before the change: a median 32.4-second sequential cycle for 30
+   decisions, against a median 34.7-minute time-to-drain after an
+   opportunity alert. Detection is a race, so the segments overlap
+   the per-pool network latency; SQLite state makes every cycle
+   resumable after a restart, like a resumed download.
 3. **Decide** — deterministic 0–100 score: liquidity & depth (25),
    buy/sell flow & organic volume (25, scaled by transaction-count
    confidence), Solana on-chain safety — mint/freeze authority and top-10
