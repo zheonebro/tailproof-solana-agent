@@ -153,7 +153,7 @@ Jupiter buy/sell probes, Devnet memo receipts), the deterministic
 scoring engine, the Research → Monitor → Decide → Act agent loop with
 nursery promotion and migration-aware drain detection, the Telegram
 notifier, the FastAPI audit dashboard, the evaluation-gate tooling,
-and 41 tests including a pre-push secret scan. The agent runs 24/7
+and 45 tests including a pre-push secret scan. The agent runs 24/7
 under systemd and has been collecting live decisions since 2 Dec 2026.
 
 ## Layout
