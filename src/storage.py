@@ -66,7 +66,13 @@ CREATE INDEX IF NOT EXISTS idx_reserve_samples_pool_time
 class Store:
     def __init__(self, path: str = "tailproof.db"):
         # check_same_thread=False: the dashboard serves from worker threads.
-        self._db = sqlite3.connect(path, check_same_thread=False)
+        # WAL + busy_timeout: the agent writes while the dashboard reads the
+        # same DB; rollback-journal mode made readers/writers lock each
+        # other out ("database is locked" -> dashboard HTTP 500).
+        self._db = sqlite3.connect(path, check_same_thread=False, timeout=30)
+        self._db.execute("PRAGMA journal_mode=WAL")
+        self._db.execute("PRAGMA busy_timeout=30000")
+        self._db.execute("PRAGMA synchronous=NORMAL")
         self._db.executescript(SCHEMA)
         # Migration for databases created before the watchlist kind column.
         cols = {r[1] for r in self._db.execute("PRAGMA table_info(watchlist)")}
