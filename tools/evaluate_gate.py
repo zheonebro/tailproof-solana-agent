@@ -239,6 +239,24 @@ def main() -> int:
         w(f"| {lo}-{hi - 1} | {len(addrs)} | {c['SURVIVED60'] + c['SURVIVED30']} | "
           f"{c['MIGRATED'] + c['MIGRATED_ALIVE']} | {c['DRAINED']} | {c['DECLINED']} | {c['CENSORED']} |")
 
+    # Cohort split: opportunity age gate rose 10 -> 30 minutes at
+    # 2026-12-03T14:56:30Z (commit 7e36e77). Pools first alerted before
+    # that instant were judged under the 10-minute gate.
+    w("")
+    w("### Age-gate cohorts (first alert before/after 2026-12-03T14:56:30Z)")
+    w("")
+    w("| Cohort | Pools | Labelled | Survived | Migrated alive | Drained | Declined | Censored | Precision |")
+    w("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
+    split = dt("2026-12-03T14:56:30+00:00")
+    for name, pred in [("age gate 10m", lambda t: t < split), ("age gate 30m", lambda t: t >= split)]:
+        addrs = [a for a, r in first_opp.items() if pred(dt(r["decided_at"]))]
+        c = collections.Counter(labels[a] for a in addrs)
+        lab_n = sum(v for k, v in c.items() if k != "CENSORED")
+        win_n = c["SURVIVED60"] + c["SURVIVED30"] + c["MIGRATED_ALIVE"]
+        prec = f"{win_n / lab_n:.1%}" if lab_n else "n/a"
+        w(f"| {name} | {len(addrs)} | {lab_n} | {c['SURVIVED60'] + c['SURVIVED30']} | "
+          f"{c['MIGRATED_ALIVE']} | {c['DRAINED']} | {c['DECLINED']} | {c['CENSORED']} | {prec} |")
+
     # ---- Drain audit ----
     w("")
     w("## ALERT_RISK drain audit")
