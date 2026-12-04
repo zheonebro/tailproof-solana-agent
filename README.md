@@ -29,7 +29,9 @@ Research → Monitor → Decide → Act
    at 60 seconds instead of 60 seconds plus cycle time. Measured
    before the change: a median 32.4-second sequential cycle for 30
    decisions, against a median 34.7-minute time-to-drain after an
-   opportunity alert. Detection is a race, so the segments overlap
+   opportunity alert. Measured after (4 Dec 2026, first 5 cycles):
+   median cycle span 7.2 seconds for 25–37 decisions, sampling
+   interval about 56 seconds instead of about 96. Detection is a race, so the segments overlap
    the per-pool network latency; SQLite state makes every cycle
    resumable after a restart, like a resumed download.
 3. **Decide** — deterministic 0–100 score: liquidity & depth (25),
