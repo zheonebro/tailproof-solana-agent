@@ -30,10 +30,18 @@ Research → Monitor → Decide → Act
    token→SOL sellability quote (20).
    `ALERT_OPPORTUNITY` requires score ≥ 75 **and** both authorities
    revoked, pool age ≥ 30 minutes, ≥ 10 hourly transactions, buy and sell
-   price impact each known and ≤ 5%, and top-10 holder share ≤ 50%.
-   The age gate was raised from 10 to 30 minutes on 3 Dec 2026 after
-   measurement showed pools alerted at 10–12 minutes drained 4 of 9
-   times, while pools alerted after 80 minutes survived 6 of 6.
+   price impact each known and ≤ 5%, top-10 holder share between 15%
+   and 50%, and a flow component below 20/25. The last two gates target
+   the launch-frenzy signature measured at the 4 Dec gate: pools whose
+   flow component reached 20+ (one-sided buy frenzy) survived only 20%
+   of the time, and pools with top-10 share under 15% (launch
+   distribution phase) only 25%. The age gate was raised from 10 to 30
+   minutes on 3 Dec 2026 after measurement showed pools alerted at
+   10–12 minutes drained 4 of 9 times, while pools alerted after
+   80 minutes survived 6 of 6; raising it further to 60 was tested at
+   the 4 Dec gate and rejected, because an eventual-alert simulation
+   showed waiting does not preserve that precision (launch pools keep
+   draining in hours 2–4).
    A >30% reserve drop against a baseline sampled 10–20 minutes earlier
    raises `ALERT_RISK`, unless the same token's liquidity moved to a
    successor pool (bonding-curve migration), which is tracked instead of
@@ -108,8 +116,25 @@ stale-baseline drain alerts, and migration-false drains under 50%.
   drain alerts, 13 confirmed drains and 1 unconfirmed bonding-curve
   drain. The four drained opportunity pools were all alerted at age
   10–12 minutes, which is why the age gate rose to 30 minutes.
-- Gates on 4 Dec and 7 Dec 2026 re-run the same criteria on post-fix
-  decisions (`--since 2026-12-03T04:09:00+00:00`).
+- Evaluation gate, 4 Dec 2026 (executed 5 Dec after the scheduled run
+  was throttled by the runtime): **FAIL (1/5)** — censored share 7.1%,
+  130 labelled pools, zero stale-baseline drains, migration-false
+  drains 1.0% (263 confirmed drains, 27 unconfirmed bonding-curve,
+  3 migration-false), but precision **40.0%** (52 survived, 74 drained,
+  4 declined). Cohort split: age-gate 10m era 57.9% (11/19), age-gate
+  30m era 36.9% (41/111). The drained pools carried the launch-frenzy
+  signature: median flow component 23.4/25 vs 13.0 for survivors,
+  median score 87 vs 79. Fixes deployed the same day: a frenzy gate
+  (flow component ≥ 20 blocks the alert) and a launch-distribution
+  gate (top-10 share < 15% blocks the alert). Backtest on the 30m
+  cohort: first-alert precision 71.4% (15/21); eventual-alert
+  simulation (held pools re-evaluated each cycle, outcomes labelled
+  from the delayed alert) 58.6% (17/29, 32 pools kept), vs 36.9% for
+  the previous gates. Full report:
+  [docs/evaluation-2026-12-04.md](docs/evaluation-2026-12-04.md).
+- The 7 Dec 2026 gate re-runs the same criteria on post-fix decisions
+  (`--since 2026-12-03T04:09:00+00:00`) with a three-era cohort split
+  (10m, 30m, and frenzy-gate eras).
 
 ## What was built since 1 Dec 2026
 
@@ -119,7 +144,7 @@ Jupiter buy/sell probes, Devnet memo receipts), the deterministic
 scoring engine, the Research → Monitor → Decide → Act agent loop with
 nursery promotion and migration-aware drain detection, the Telegram
 notifier, the FastAPI audit dashboard, the evaluation-gate tooling,
-and 32 tests including a pre-push secret scan. The agent runs 24/7
+and 41 tests including a pre-push secret scan. The agent runs 24/7
 under systemd and has been collecting live decisions since 2 Dec 2026.
 
 ## Layout

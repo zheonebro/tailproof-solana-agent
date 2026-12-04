@@ -51,10 +51,24 @@ BONDING_CURVE_DEXES = {"meteora-dbc", "pump-fun", "raydium-launchlab", "bags-fm"
 # sample, opportunity pools alerted at age 10-12m drained 4 of 9 times,
 # while pools alerted after 80m survived 6 of 6. Young pools stay on the
 # watchlist and can still alert at 30m with more evidence.
+# Age 60 was tested at the 4 Dec gate and rejected: an eventual-alert
+# simulation (alert delayed to 60m, outcome labelled from the delayed
+# alert) gave 39.6% precision, because launch pools keep draining in
+# hours 2-4; the 73% first-alert figure for age>=60 was discovery-age
+# selection, not an effect of waiting.
 MIN_OPPORTUNITY_AGE_MINUTES = 30.0
 MIN_OPPORTUNITY_TX = 10
 MAX_OPPORTUNITY_IMPACT_PCT = 5.0
 MAX_OPPORTUNITY_TOP10_PCT = 50.0
+# 4 Dec 2026 gate (docs/evaluation-2026-12-04.md): precision 40.0% on
+# 130 labelled pools. In the 30m cohort, drained pools had median flow
+# 23.4/25 vs 13.0 for survivors; the flow>=20 bucket precision was 20%
+# (10/49) and top-10 share under 15% precision was 25% (20/80) — the
+# launch-frenzy signature. Chosen package (flow<20 and top10>=15):
+# first-alert backtest 71.4% (15/21), eventual-alert simulation 58.6%
+# (17/29, 32 pools kept), vs 36.9% for the previous gates.
+MAX_OPPORTUNITY_FLOW = 20.0
+MIN_OPPORTUNITY_TOP10_PCT = 15.0
 MIN_DRAIN_BASELINE_USD = 2_000.0
 FLOW_FULL_CONFIDENCE_TX = 30
 
@@ -268,6 +282,13 @@ def evaluate(m: PoolMetrics, s: SafetyChecks, t: Tradability) -> ScoreResult:
          "HIGH_SELL_IMPACT", f"sell price impact {t.sell_price_impact_pct}% exceeds {MAX_OPPORTUNITY_IMPACT_PCT:.0f}%"),
         (s.top10_holder_pct is not None and s.top10_holder_pct <= MAX_OPPORTUNITY_TOP10_PCT,
          "HOLDER_CONCENTRATION_HIGH", f"top-10 holder share {s.top10_holder_pct}% exceeds {MAX_OPPORTUNITY_TOP10_PCT:.0f}%"),
+        (flow < MAX_OPPORTUNITY_FLOW, "FRENZY_FLOW",
+         f"flow component {flow:.1f}/25 >= {MAX_OPPORTUNITY_FLOW:.0f}: launch-frenzy signature "
+         f"(4 Dec gate: flow>=20 bucket precision 20%)"),
+        (s.top10_holder_pct is not None and s.top10_holder_pct >= MIN_OPPORTUNITY_TOP10_PCT,
+         "LAUNCH_DISTRIBUTION",
+         f"top-10 holder share {s.top10_holder_pct}% < {MIN_OPPORTUNITY_TOP10_PCT:.0f}%: "
+         f"launch-distribution frenzy signature (4 Dec gate: top10<15 bucket precision 25%)"),
     ]
     failed_gates = [(flag, why) for ok, flag, why in opportunity_gates if not ok]
 

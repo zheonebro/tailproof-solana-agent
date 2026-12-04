@@ -11,10 +11,10 @@ def good_pool(**over) -> PoolMetrics:
         reserve_usd=48_210,
         reserve_usd_15m_ago=42_900,
         volume_h1_usd=112_450,
-        buys_m15=94,
-        sells_m15=31,
-        buys_h1=310,
-        sells_h1=120,
+        buys_m15=60,
+        sells_m15=40,
+        buys_h1=210,
+        sells_h1=140,
         pool_age_minutes=38,
     )
     base.update(over)
@@ -124,6 +124,36 @@ def test_bonding_curve_no_sell_route_is_risk_when_concentrated():
     t = Tradability(buy_price_impact_pct=0.4, sell_route_exists=False, sell_price_impact_pct=None)
     result = evaluate(good_pool(dex_id="pump-fun"), s, t)
     assert result.decision is Decision.ALERT_RISK
+
+
+def test_frenzy_flow_is_held_at_watchlist_even_at_45_minutes():
+    # 4 Dec gate: flow>=20 bucket precision 20% (10/49); a 45-minute pool
+    # in launch frenzy must wait, not alert.
+    result = evaluate(good_pool(pool_age_minutes=45.0, buys_h1=900, sells_h1=100,
+                                buys_m15=300, sells_m15=30), safe(), tradable())
+    assert result.decision is Decision.WATCHLIST
+    assert "FRENZY_FLOW" in result.flags
+    assert result.components["flow"] >= 20
+
+
+def test_calm_45_minute_pool_alerts():
+    result = evaluate(good_pool(pool_age_minutes=45.0), safe(), tradable())
+    assert result.decision is Decision.ALERT_OPPORTUNITY
+    assert result.components["flow"] < 20
+
+
+def test_launch_distribution_top10_below_15_is_held():
+    # 4 Dec gate: top10<15 bucket precision 25% (20/80).
+    s = SafetyChecks(mint_authority_revoked=True, freeze_authority_revoked=True, top10_holder_pct=8.0)
+    result = evaluate(good_pool(pool_age_minutes=45.0), s, tradable())
+    assert result.decision is Decision.WATCHLIST
+    assert "LAUNCH_DISTRIBUTION" in result.flags
+
+
+def test_top10_at_15_passes_distribution_gate():
+    s = SafetyChecks(mint_authority_revoked=True, freeze_authority_revoked=True, top10_holder_pct=15.0)
+    result = evaluate(good_pool(pool_age_minutes=45.0), s, tradable())
+    assert result.decision is Decision.ALERT_OPPORTUNITY
 
 
 def test_pool_under_30_minutes_is_held_at_watchlist():

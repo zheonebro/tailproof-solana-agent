@@ -21,7 +21,7 @@ def _pool_item(address: str, reserve: float, created_minutes_ago: int = 38) -> d
             "base_token_price_usd": "0.00412",
             "reserve_in_usd": str(reserve),
             "volume_usd": {"h1": "112450"},
-            "transactions": {"m15": {"buys": 94, "sells": 31}, "h1": {"buys": 310, "sells": 120}},
+            "transactions": {"m15": {"buys": 60, "sells": 40}, "h1": {"buys": 210, "sells": 140}},
             "price_change_percentage": {"m15": "18.4", "h1": "42.0"},
             "pool_created_at": created,
         },
