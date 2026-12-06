@@ -157,6 +157,33 @@ class Store:
         )
         self._db.commit()
 
+    def dashboard_stats(self) -> dict:
+        """Aggregate counters for the live audit dashboard header."""
+        row = self._db.execute(
+            """
+            SELECT
+                (SELECT COUNT(*) FROM decisions),
+                (SELECT COUNT(*) FROM alerts_sent),
+                (SELECT COUNT(*) FROM decisions WHERE memo_signature IS NOT NULL),
+                (SELECT COUNT(*) FROM watchlist),
+                (SELECT MAX(decided_at) FROM decisions)
+            """
+        ).fetchone()
+        tracked_by_kind = {
+            kind: int(count)
+            for kind, count in self._db.execute(
+                "SELECT kind, COUNT(*) FROM watchlist GROUP BY kind"
+            ).fetchall()
+        }
+        return {
+            "decisions": int(row[0]),
+            "alerts_sent": int(row[1]),
+            "devnet_memos": int(row[2]),
+            "tracked_pools": int(row[3]),
+            "tracked_by_kind": tracked_by_kind,
+            "latest_decision_at": row[4],
+        }
+
     def recent_decisions(self, limit: int = 50) -> list[dict]:
         rows = self._db.execute(
             """

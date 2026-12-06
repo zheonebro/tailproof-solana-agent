@@ -64,6 +64,26 @@ Research → Monitor → Decide → Act
    `pool | score | decision | sha256(snapshot)` to the Solana Devnet Memo
    program so anyone can verify the agent acted, and on exactly which data.
 
+## Screenshots
+
+Live dashboard captured from the running agent on 6 Dec 2026. Market data
+shown in these screenshots is attributed as **Data by Coingecko API**.
+
+![TailProof dashboard overview with live statistics and evaluation summary](docs/screenshots/dashboard-overview.png)
+
+*Overview: live decision, alert, Devnet memo, and tracked-pool counters,
+plus the public evaluation summary.*
+
+![TailProof recent decisions with color-coded outcomes and Solscan proof links](docs/screenshots/dashboard-decisions.png)
+
+*Recent decisions: color-coded opportunity, risk, watchlist, and ignore
+outcomes with flags and clickable Devnet proof links.*
+
+![TailProof watchlist with nursery, watch, and opportunity pools](docs/screenshots/dashboard-watchlist.png)
+
+*Watchlist: nursery, watch, and opportunity pools with last reserve and
+last-checked time.*
+
 ## Role of the CoinGecko API
 
 CoinGecko is the agent's only market-data source (Analyst plan):
@@ -155,7 +175,7 @@ Jupiter buy/sell probes, Devnet memo receipts), the deterministic
 scoring engine, the Research → Monitor → Decide → Act agent loop with
 nursery promotion and migration-aware drain detection, the Telegram
 notifier, the FastAPI audit dashboard, the evaluation-gate tooling,
-and 45 tests including a pre-push secret scan. The agent runs 24/7
+and 46 tests including a pre-push secret scan. The agent runs 24/7
 under systemd and has been collecting live decisions since 2 Dec 2026.
 
 ## Layout
@@ -169,3 +189,6 @@ under systemd and has been collecting live decisions since 2 Dec 2026.
 - `src/storage.py` — SQLite snapshots, watchlist, decisions
 - `tools/evaluate_gate.py` — read-only evaluation-gate analysis (precision,
   drain audit, call budget) against pre-registered criteria
+- `docs/screenshots/` — live dashboard screenshots captured from real data
+- `docs/video-demo-framework.md` — timed shot list, voiceover, assets, and
+  production checklist for the ≤3-minute hackathon demo
