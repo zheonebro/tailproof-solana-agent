@@ -4,6 +4,8 @@ CoinGecko API and is attributed as such."""
 from __future__ import annotations
 
 import html
+import threading
+import time
 
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse, JSONResponse
@@ -29,24 +31,79 @@ def create_app(store: Store | None = None) -> FastAPI:
     app = FastAPI(title="TailProof — Solana Long-Tail Pool & Risk Sentinel")
     db = store or Store()
 
+    # Header stats are cached for 60s, stale-while-revalidate: an
+    # expired cache is served instantly while a background thread
+    # refreshes it, so no request ever queues behind a stats scan.
+    # The memo count is maintained incrementally (memo_signature is
+    # fixed at insert), making refreshes O(new decisions); only the
+    # startup pre-warm pays the one full count. The decisions table
+    # below stays live on every request.
+    _stats_state: dict = {"value": None, "at": 0.0, "memo_base": 0, "memo_last_id": 0}
+    _stats_lock = threading.Lock()
+
+    def _refresh_stats() -> None:
+        if not _stats_lock.acquire(blocking=False):
+            return
+        try:
+            with db.readonly() as conn:
+                max_id = conn.execute(
+                    "SELECT COALESCE(MAX(id), 0) FROM decisions"
+                ).fetchone()[0]
+                added = conn.execute(
+                    "SELECT COUNT(*) FROM decisions "
+                    "WHERE memo_signature IS NOT NULL AND id > ? AND id <= ?",
+                    (_stats_state["memo_last_id"], max_id),
+                ).fetchone()[0]
+                memos = _stats_state["memo_base"] + int(added)
+                value = db.dashboard_stats(conn=conn, memo_count=memos)
+            _stats_state.update(
+                value=value, at=time.monotonic(),
+                memo_base=memos, memo_last_id=int(max_id),
+            )
+        except Exception as exc:  # keep serving stale; next request retries
+            print(f"[dashboard] stats refresh failed: {exc}", flush=True)
+        finally:
+            _stats_lock.release()
+
+    def cached_stats() -> dict:
+        if _stats_state["value"] is None:
+            _refresh_stats()
+            for _ in range(300):  # pre-warm thread may still be counting
+                if _stats_state["value"] is not None:
+                    break
+                time.sleep(0.1)
+            if _stats_state["value"] is None:
+                return db.dashboard_stats()
+            return _stats_state["value"]
+        if time.monotonic() - _stats_state["at"] >= 60:
+            threading.Thread(target=_refresh_stats, daemon=True).start()
+        return _stats_state["value"]
+
+    threading.Thread(target=_refresh_stats, daemon=True).start()
+
     @app.get("/api/decisions")
     def decisions(limit: int = 50):
-        return JSONResponse(db.recent_decisions(limit=limit))
+        with db.readonly() as conn:
+            return JSONResponse(db.recent_decisions(limit=limit, conn=conn))
 
     @app.get("/api/watchlist")
     def watchlist():
-        return JSONResponse(db.watch_all())
+        with db.readonly() as conn:
+            return JSONResponse(db.watch_all(conn=conn))
 
     @app.get("/", response_class=HTMLResponse)
     def index():
-        stats = db.dashboard_stats()
+        stats = cached_stats()
         tracked = stats["tracked_by_kind"]
         tracked_detail = " · ".join(
             f"{tracked.get(kind, 0):,} {label}"
             for kind, label in (("opp", "opportunity"), ("watch", "watch"), ("nursery", "nursery"))
         )
+        with db.readonly() as conn:
+            recent = db.recent_decisions(limit=50, conn=conn)
+            watch = db.watch_all(conn=conn)
         rows = []
-        for d in db.recent_decisions(limit=50):
+        for d in recent:
             memo = (
                 f'<a class="proof-link" href="{SOLSCAN_DEVNET_TX.format(sig=d["memo_signature"])}">Solscan proof</a>'
                 if d["memo_signature"] else '<span class="muted">—</span>'
@@ -68,7 +125,7 @@ def create_app(store: Store | None = None) -> FastAPI:
             f"<td>${(w['last_reserve_usd'] or 0):,.0f}</td>"
             f"<td class=\"time\">{html.escape(w['last_checked_at'] or '')}</td>"
             "</tr>"
-            for w in db.watch_all()
+            for w in watch
         )
         return f"""<!doctype html>
 <html><head><meta charset="utf-8"><meta http-equiv="refresh" content="30">

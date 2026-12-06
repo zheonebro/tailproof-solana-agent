@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
 SCHEMA = """
@@ -69,6 +70,7 @@ class Store:
         # WAL + busy_timeout: the agent writes while the dashboard reads the
         # same DB; rollback-journal mode made readers/writers lock each
         # other out ("database is locked" -> dashboard HTTP 500).
+        self._path = path
         self._db = sqlite3.connect(path, check_same_thread=False, timeout=30)
         self._db.execute("PRAGMA journal_mode=WAL")
         self._db.execute("PRAGMA busy_timeout=30000")
@@ -82,6 +84,34 @@ class Store:
 
     def close(self) -> None:
         self._db.close()
+
+    @contextmanager
+    def readonly(self):
+        """Yield a short-lived read-only connection for dashboard reads.
+
+        The dashboard serves from a thread pool; sharing the writer
+        connection across those threads serialised every request behind
+        whichever query was stuck reading pages from disk, and the long
+        read snapshot blocked WAL checkpointing. A fresh read-only
+        connection per request keeps reads independent, fails fast
+        (5s instead of 30s), and never holds the writer connection.
+        """
+        if self._path == ":memory:":
+            yield self._db
+            return
+        try:
+            conn = sqlite3.connect(
+                f"file:{self._path}?mode=ro", uri=True, timeout=5,
+                check_same_thread=False,
+            )
+        except sqlite3.Error:
+            conn = sqlite3.connect(self._path, timeout=5, check_same_thread=False)
+        try:
+            conn.execute("PRAGMA busy_timeout=5000")
+            conn.execute("PRAGMA query_only=ON")
+            yield conn
+        finally:
+            conn.close()
 
     def save_snapshot(self, fetched_at: str, endpoint: str, pool_address: str | None, raw: dict) -> int:
         cur = self._db.execute(
@@ -117,8 +147,8 @@ class Store:
         )
         self._db.commit()
 
-    def watch_all(self) -> list[dict]:
-        rows = self._db.execute(
+    def watch_all(self, conn=None) -> list[dict]:
+        rows = (conn or self._db).execute(
             "SELECT pool_address, last_reserve_usd, last_checked_at, kind FROM watchlist"
         ).fetchall()
         return [
@@ -157,35 +187,47 @@ class Store:
         )
         self._db.commit()
 
-    def dashboard_stats(self) -> dict:
-        """Aggregate counters for the live audit dashboard header."""
-        row = self._db.execute(
-            """
-            SELECT
-                (SELECT COUNT(*) FROM decisions),
-                (SELECT COUNT(*) FROM alerts_sent),
-                (SELECT COUNT(*) FROM decisions WHERE memo_signature IS NOT NULL),
-                (SELECT COUNT(*) FROM watchlist),
-                (SELECT MAX(decided_at) FROM decisions)
-            """
+    def dashboard_stats(self, conn=None, memo_count: int | None = None) -> dict:
+        """Aggregate counters for the live audit dashboard header.
+
+        Decisions are append-only (AUTOINCREMENT, never deleted), so
+        MAX(id) equals COUNT(*) without scanning the wide decisions
+        table; the latest timestamp comes from the newest row by id.
+        The memo count is the one remaining scan: HTTP callers pass a
+        memo_count maintained incrementally (memo_signature is set at
+        insert and never updated, so counting only newer ids is exact).
+        """
+        db = conn or self._db
+        decisions = db.execute(
+            "SELECT COALESCE(MAX(id), 0) FROM decisions"
+        ).fetchone()[0]
+        latest = db.execute(
+            "SELECT decided_at FROM decisions ORDER BY id DESC LIMIT 1"
         ).fetchone()
+        alerts_sent = db.execute("SELECT COUNT(*) FROM alerts_sent").fetchone()[0]
+        devnet_memos = memo_count
+        if devnet_memos is None:
+            devnet_memos = db.execute(
+                "SELECT COUNT(*) FROM decisions WHERE memo_signature IS NOT NULL"
+            ).fetchone()[0]
+        tracked_pools = db.execute("SELECT COUNT(*) FROM watchlist").fetchone()[0]
         tracked_by_kind = {
             kind: int(count)
-            for kind, count in self._db.execute(
+            for kind, count in db.execute(
                 "SELECT kind, COUNT(*) FROM watchlist GROUP BY kind"
             ).fetchall()
         }
         return {
-            "decisions": int(row[0]),
-            "alerts_sent": int(row[1]),
-            "devnet_memos": int(row[2]),
-            "tracked_pools": int(row[3]),
+            "decisions": int(decisions),
+            "alerts_sent": int(alerts_sent),
+            "devnet_memos": int(devnet_memos),
+            "tracked_pools": int(tracked_pools),
             "tracked_by_kind": tracked_by_kind,
-            "latest_decision_at": row[4],
+            "latest_decision_at": latest[0] if latest else None,
         }
 
-    def recent_decisions(self, limit: int = 50) -> list[dict]:
-        rows = self._db.execute(
+    def recent_decisions(self, limit: int = 50, conn=None) -> list[dict]:
+        rows = (conn or self._db).execute(
             """
             SELECT decided_at, pool_address, score, decision, flags_json, memo_signature
             FROM decisions ORDER BY id DESC LIMIT ?
@@ -195,14 +237,16 @@ class Store:
         return [
             {
                 "decided_at": r[0], "pool_address": r[1], "score": r[2],
-                "decision": r[3], "flags": json.loads(r[4]), "memo_signature": r[5],
+                # Legacy rows can carry NULL flags_json; treat as no flags.
+                "decision": r[3], "flags": json.loads(r[4] or "[]"),
+                "memo_signature": r[5],
             }
             for r in rows
         ]
 
-    def decision_by_memo(self, memo_signature: str) -> dict | None:
+    def decision_by_memo(self, memo_signature: str, conn=None) -> dict | None:
         """Look up the decision a Devnet receipt was written for."""
-        row = self._db.execute(
+        row = (conn or self._db).execute(
             """
             SELECT decided_at, pool_address, score, decision, flags_json, reasons_json
             FROM decisions WHERE memo_signature = ?
@@ -213,12 +257,12 @@ class Store:
             return None
         return {
             "decided_at": row[0], "pool_address": row[1], "score": row[2],
-            "decision": row[3], "flags": json.loads(row[4]),
-            "reasons": json.loads(row[5]), "memo_signature": memo_signature,
+            "decision": row[3], "flags": json.loads(row[4] or "[]"),
+            "reasons": json.loads(row[5] or "[]"), "memo_signature": memo_signature,
         }
 
-    def pool_decisions(self, pool_address: str, limit: int = 5) -> list[dict]:
-        rows = self._db.execute(
+    def pool_decisions(self, pool_address: str, limit: int = 5, conn=None) -> list[dict]:
+        rows = (conn or self._db).execute(
             """
             SELECT decided_at, score, decision, flags_json, memo_signature
             FROM decisions WHERE pool_address = ? ORDER BY id DESC LIMIT ?
@@ -228,7 +272,7 @@ class Store:
         return [
             {
                 "decided_at": r[0], "score": r[1], "decision": r[2],
-                "flags": json.loads(r[3]), "memo_signature": r[4],
+                "flags": json.loads(r[3] or "[]"), "memo_signature": r[4],
             }
             for r in rows
         ]
