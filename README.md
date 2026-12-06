@@ -118,6 +118,35 @@ Tests (scoring edge cases + pre-push secret scan):
 pytest tests/
 ```
 
+## MCP server (for other agents)
+
+TailProof exposes its live evidence over the Model Context Protocol
+(stdio JSON-RPC), so Claude Desktop, Cursor, Codex or a custom
+orchestrator can query the agent directly:
+
+```bash
+python -m src.mcp_server
+```
+
+Tools: `tailproof_stats` (live counters + evaluation-gate summary),
+`tailproof_recent_decisions`, `tailproof_watchlist`,
+`tailproof_pool_check` (score one pool with the live gates,
+read-only — no alert sent, no receipt written), and
+`tailproof_verify_receipt` (resolve a Devnet memo signature to the
+decision it proves). Example client config:
+
+```json
+{
+  "mcpServers": {
+    "tailproof": {
+      "command": "python",
+      "args": ["-m", "src.mcp_server"],
+      "cwd": "/path/to/tailproof-solana-agent"
+    }
+  }
+}
+```
+
 The Devnet memo wallet needs a small amount of Devnet SOL. The public RPC
 faucet is closed and the web faucet blocks automated agents, so fund the
 wallet once by any means (for example https://faucet.solana.com in a
@@ -175,7 +204,7 @@ Jupiter buy/sell probes, Devnet memo receipts), the deterministic
 scoring engine, the Research → Monitor → Decide → Act agent loop with
 nursery promotion and migration-aware drain detection, the Telegram
 notifier, the FastAPI audit dashboard, the evaluation-gate tooling,
-and 46 tests including a pre-push secret scan. The agent runs 24/7
+and 53 tests including a pre-push secret scan. The agent runs 24/7
 under systemd and has been collecting live decisions since 2 Dec 2026.
 
 ## Layout

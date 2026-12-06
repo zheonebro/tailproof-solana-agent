@@ -179,11 +179,12 @@ re-check the total voiceover word count and runtime.
    `CoinGecko API → raw snapshot → Solana RPC + Jupiter → score → Telegram + dashboard + Devnet memo`.
 2. Highlight each block as the voiceover names it.
 3. Briefly show the README headings for CoinGecko and Solana usage.
-4. Keep the CoinGecko attribution visible on the diagram and dashboard shots.
+4. Show one MCP tool call (`tailproof_pool_check`) returning a live score, proving other agents can consume TailProof directly.
+5. Keep the CoinGecko attribution visible on the diagram and dashboard shots.
 
 **Voiceover**
 
-> CoinGecko is the only market-data source: new pools, trending pools, megafilter, pool details, and token pools for migration checks. Solana mainnet verifies mint and freeze authority plus holder concentration. Jupiter tests both buy and sell routes, including the reversed quote that exposes unsellable tokens. SQLite keeps the raw evidence replayable. The scoring engine is deterministic, so the same snapshot and checks always produce the same decision. That makes every alert replayable during evaluation.
+> CoinGecko is the only market-data source: new pools, trending pools, megafilter, pool details, and token pools for migration checks. Solana mainnet verifies mint and freeze authority plus holder concentration. Jupiter tests both buy and sell routes, including the reversed quote that exposes unsellable tokens. SQLite keeps the raw evidence replayable. The scoring engine is deterministic, so the same snapshot and checks always produce the same decision. Other agents can query all of it through the MCP server. That makes every alert replayable during evaluation.
 
 **On-screen text**
 

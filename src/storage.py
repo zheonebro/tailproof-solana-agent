@@ -200,6 +200,39 @@ class Store:
             for r in rows
         ]
 
+    def decision_by_memo(self, memo_signature: str) -> dict | None:
+        """Look up the decision a Devnet receipt was written for."""
+        row = self._db.execute(
+            """
+            SELECT decided_at, pool_address, score, decision, flags_json, reasons_json
+            FROM decisions WHERE memo_signature = ?
+            """,
+            (memo_signature,),
+        ).fetchone()
+        if not row:
+            return None
+        return {
+            "decided_at": row[0], "pool_address": row[1], "score": row[2],
+            "decision": row[3], "flags": json.loads(row[4]),
+            "reasons": json.loads(row[5]), "memo_signature": memo_signature,
+        }
+
+    def pool_decisions(self, pool_address: str, limit: int = 5) -> list[dict]:
+        rows = self._db.execute(
+            """
+            SELECT decided_at, score, decision, flags_json, memo_signature
+            FROM decisions WHERE pool_address = ? ORDER BY id DESC LIMIT ?
+            """,
+            (pool_address, limit),
+        ).fetchall()
+        return [
+            {
+                "decided_at": r[0], "score": r[1], "decision": r[2],
+                "flags": json.loads(r[3]), "memo_signature": r[4],
+            }
+            for r in rows
+        ]
+
     def prune_snapshots(self, keep_hours: int = 48) -> int:
         cutoff = (datetime.now(timezone.utc) - timedelta(hours=keep_hours)).isoformat()
         cur = self._db.execute("DELETE FROM snapshots WHERE fetched_at < ?", (cutoff,))
