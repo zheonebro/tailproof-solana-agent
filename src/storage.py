@@ -277,10 +277,38 @@ class Store:
             for r in rows
         ]
 
-    def prune_snapshots(self, keep_hours: int = 48) -> int:
+    def prune_snapshots(self, keep_hours: int = 48, alerted_keep_hours: int = 24 * 14) -> int:
+        """Prune snapshots and reserve samples older than keep_hours.
+
+        Reserve samples of pools that ever received an alert decision
+        (ALERT_OPPORTUNITY / ALERT_RISK) are kept alerted_keep_hours
+        instead. The 7 Dec 2026 gate showed the 48-hour prune deleting
+        the evidence the gate audits: the 4 Dec gate labelled 130
+        opportunity pools over the same window, the 7 Dec gate only 65,
+        and all 386 stale-baseline drains sat before the prune cutoff,
+        so gates over a longer window could no longer be measured.
+        Snapshots (raw JSON) still prune at keep_hours; the gate audits
+        reserve samples, not snapshots.
+        """
         cutoff = (datetime.now(timezone.utc) - timedelta(hours=keep_hours)).isoformat()
+        alerted_cutoff = (
+            datetime.now(timezone.utc) - timedelta(hours=alerted_keep_hours)
+        ).isoformat()
         cur = self._db.execute("DELETE FROM snapshots WHERE fetched_at < ?", (cutoff,))
-        self._db.execute("DELETE FROM reserve_samples WHERE sampled_at < ?", (cutoff,))
+        alerted = (
+            "SELECT DISTINCT pool_address FROM decisions "
+            "WHERE decision IN ('ALERT_OPPORTUNITY', 'ALERT_RISK')"
+        )
+        self._db.execute(
+            f"""DELETE FROM reserve_samples WHERE sampled_at < ?
+                AND pool_address NOT IN ({alerted})""",
+            (cutoff,),
+        )
+        self._db.execute(
+            f"""DELETE FROM reserve_samples WHERE sampled_at < ?
+                AND pool_address IN ({alerted})""",
+            (alerted_cutoff,),
+        )
         self._db.commit()
         return cur.rowcount
 

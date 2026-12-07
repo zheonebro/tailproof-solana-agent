@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from src.agent_loop import Agent
+from src.agent_loop import MONITOR_INTERVAL_S, Agent
 from src.coingecko_client import FetchResult
 from src.config import Config
 from src.scoring import SafetyChecks, Tradability
@@ -207,3 +207,9 @@ def test_reserve_baseline_requires_fresh_sample(tmp_path):
     assert store.reserve_baseline("PoolX", now.isoformat()) is None
     store.add_reserve_sample("PoolX", (now - timedelta(minutes=14)).isoformat(), 49_000)
     assert store.reserve_baseline("PoolX", now.isoformat()) == 49_000
+
+
+def test_monitor_interval_is_90s_for_coingecko_budget():
+    # 7 Dec 2026 gate: 2,243.5 calls/hour vs the 500k Analyst cap, ~136k
+    # already spent — 60s projects to ~585k by 15 Dec, 90s to ~436k.
+    assert MONITOR_INTERVAL_S == 90

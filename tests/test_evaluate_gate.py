@@ -30,3 +30,11 @@ def test_baseline_none_when_only_stale_sample_exists():
 def test_baseline_none_when_no_sample_at_or_before_10m():
     samples = [(T0 - timedelta(minutes=5), 10_000.0)]
     assert mod.baseline_sample(samples, T0) is None
+
+
+def test_estimate_cumulative_calls_counts_decisions_plus_research():
+    now = datetime(2026, 12, 7, 3, 10, tzinfo=timezone.utc)
+    first = "2026-12-07T02:10:00+00:00"
+    # 1 hour span = 30 research cycles x 3 list calls = 90
+    assert mod.estimate_cumulative_calls(1000, first, now) == 1090
+    assert mod.estimate_cumulative_calls(1000, None, now) == 1000

@@ -34,6 +34,20 @@ from datetime import datetime, timedelta, timezone
 BONDING_DEXES = {"meteora-dbc", "pump-fun", "raydium-launchlab", "bags-fm"}
 
 
+def estimate_cumulative_calls(total_decisions: int, first_decision_iso: str | None,
+                              now: datetime, research_interval_s: float = 120.0,
+                              research_calls_per_cycle: int = 3) -> int:
+    """Estimate CoinGecko calls spent so far. Decisions are never pruned
+    and each cost at least one pool-detail fetch; research adds list
+    calls per cycle since the first decision. Snapshots are pruned at
+    48h, so the stored snapshot count understates cumulative use."""
+    if not first_decision_iso:
+        return total_decisions
+    span_s = (now - dt(first_decision_iso)).total_seconds()
+    research = int(span_s / research_interval_s) * research_calls_per_cycle
+    return total_decisions + research
+
+
 def baseline_sample(samples: list, t0: datetime):
     """Mirror storage.reserve_baseline: sample 10-20m before t0, closest to 15m."""
     target = t0 - timedelta(minutes=15)
@@ -239,16 +253,24 @@ def main() -> int:
         w(f"| {lo}-{hi - 1} | {len(addrs)} | {c['SURVIVED60'] + c['SURVIVED30']} | "
           f"{c['MIGRATED'] + c['MIGRATED_ALIVE']} | {c['DRAINED']} | {c['DECLINED']} | {c['CENSORED']} |")
 
-    # Cohort split: opportunity age gate rose 10 -> 30 minutes at
-    # 2026-12-03T14:56:30Z (commit 7e36e77). Pools first alerted before
-    # that instant were judged under the 10-minute gate.
+    # Three eras: the opportunity age gate rose 10 -> 30 minutes at
+    # 2026-12-03T14:56:30Z (commit 7e36e77), and the FRENZY_FLOW +
+    # LAUNCH_DISTRIBUTION gates deployed at 2026-12-04T18:50:30Z
+    # (commit 1c43ff8). Pools are bucketed by first-alert time; the
+    # frenzy era is the live test of the 5 Dec package (target
+    # precision >= 50% on that era, vs 58.6% eventual backtest).
     w("")
-    w("### Age-gate cohorts (first alert before/after 2026-12-03T14:56:30Z)")
+    w("### Eras (first alert: age gate 10m / age gate 30m / frenzy gates)")
     w("")
-    w("| Cohort | Pools | Labelled | Survived | Migrated alive | Drained | Declined | Censored | Precision |")
+    w("| Era | Pools | Labelled | Survived | Migrated alive | Drained | Declined | Censored | Precision |")
     w("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
-    split = dt("2026-12-03T14:56:30+00:00")
-    for name, pred in [("age gate 10m", lambda t: t < split), ("age gate 30m", lambda t: t >= split)]:
+    split1 = dt("2026-12-03T14:56:30+00:00")
+    split2 = dt("2026-12-04T18:50:30+00:00")
+    for name, pred in [
+        ("age gate 10m (< 2026-12-03T14:56:30Z)", lambda t: t < split1),
+        ("age gate 30m (2026-12-03T14:56:30Z .. 2026-12-04T18:50:30Z)", lambda t: split1 <= t < split2),
+        ("frenzy gates (>= 2026-12-04T18:50:30Z)", lambda t: t >= split2),
+    ]:
         addrs = [a for a, r in first_opp.items() if pred(dt(r["decided_at"]))]
         c = collections.Counter(labels[a] for a in addrs)
         lab_n = sum(v for k, v in c.items() if k != "CENSORED")
@@ -319,7 +341,15 @@ def main() -> int:
     deadline = datetime(2026, 12, 15, 11, 0, tzinfo=timezone.utc)  # 18:00 WIB
     remaining_hours = max(0.0, (deadline - now).total_seconds() / 3600)
     projected = total_snaps + rate * remaining_hours
-    w(f"- Projected fetches by 15 Dec 18:00 WIB at current rate: {projected:,.0f} of 500,000 Analyst calls")
+    w(f"- Projected fetches by 15 Dec 18:00 WIB at current rate (stored-snapshot "
+      f"basis; understates: snapshots prune at 48h): {projected:,.0f} of 500,000 Analyst calls")
+    first_decision = db.execute("SELECT MIN(decided_at) FROM decisions").fetchone()[0]
+    estimated_used = estimate_cumulative_calls(all_decisions_count, first_decision, now)
+    projected_used = estimated_used + rate * remaining_hours
+    w(f"- Estimated CoinGecko calls spent (decisions + research cycles, first "
+      f"decision {str(first_decision)[:16]}): {estimated_used:,}")
+    w(f"- Projected cumulative calls by 15 Dec 18:00 WIB at current rate: "
+      f"{projected_used:,.0f} of 500,000 Analyst calls")
 
     # Watchlist health
     w("")

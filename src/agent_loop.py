@@ -31,7 +31,13 @@ NURSERY_CHECK_EVERY = 3  # nursery pools are reserve-checked every 3rd cycle
 MIGRATION_MIN_SUCCESSOR_RESERVE_USD = 500
 ALERT_COOLDOWN = timedelta(minutes=30)
 RESEARCH_INTERVAL_S = 120
-MONITOR_INTERVAL_S = 60
+# 90s, not 60s: the 7 Dec 2026 gate measured a 2,243.5/hour fetch rate
+# against the 500,000-call Analyst cap, with ~136k calls already spent
+# since 2 Dec — at 60s the projection reaches ~585k by the 15 Dec
+# submit deadline. At 90s the rate scales to ~1,500/hour and the
+# projection to ~436k, a ~64k margin. Detection cost is ~30s of extra
+# sampling delay against a 34.7-minute median time-to-drain.
+MONITOR_INTERVAL_S = 90
 # Download-manager segmentation: pool evaluations run as parallel
 # segments instead of one sequential queue. Measured 4 Dec 2026: the
 # sequential monitor cycle spanned a median 32.4s for 30 decisions
@@ -393,6 +399,7 @@ class Agent:
             # MONITOR_INTERVAL_S instead of interval + cycle duration,
             # so parallel segments translate into fresher samples.
             elapsed = loop.time() - cycle_start
+            print(f"[tailproof] cycle span {elapsed:.1f}s")
             await asyncio.sleep(max(0.0, MONITOR_INTERVAL_S - elapsed))
 
 
