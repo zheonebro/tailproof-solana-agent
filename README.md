@@ -192,9 +192,29 @@ stale-baseline drain alerts, and migration-false drains under 50%.
   from the delayed alert) 58.6% (17/29, 32 pools kept), vs 36.9% for
   the previous gates. Full report:
   [docs/evaluation-2026-12-04.md](docs/evaluation-2026-12-04.md).
-- The 7 Dec 2026 gate re-runs the same criteria on post-fix decisions
-  (`--since 2026-12-03T04:09:00+00:00`) with a three-era cohort split
-  (10m, 30m, and frenzy-gate eras).
+- Evaluation gate, 7 Dec 2026: **FAIL (3/5)** — precision 63.1% on
+  65 labelled pools (41 survived), censored share 69.5% (148 of 213),
+  migration-false drains 1.0%, but 386 stale-baseline drains. Both
+  failures were retention artifacts: the 48-hour prune had deleted
+  the samples the audit needs, and every stale drain was a first
+  drain before the prune cutoff. Frenzy era alone: 60.7% precision
+  (34/56), above the 58.6% backtest. Fixes deployed the same day:
+  samples for pools that ever alerted are kept 14 days, monitor
+  cadence 60s → 90s (call budget to 15 Dec projected at ~436k of
+  500k). Full report:
+  [docs/evaluation-2026-12-07.md](docs/evaluation-2026-12-07.md).
+- Evaluation gate, 11 Dec 2026 (frenzy era,
+  `--since 2026-12-04T18:50:30+00:00`): **FAIL (4/5)** — censored
+  share 15.5%, 164 labelled pools, precision **57.3%** (94 survived,
+  69 drained, 1 declined, 30 censored), migration-false drains 0.1%,
+  but 94 stale-baseline drains. 93 of the 94 are 4–5 Dec first
+  drains whose samples were pruned before the 14-day retention fix
+  could keep them (same artifact class as 7 Dec); the one live case
+  is 9 Dec, a pool whose sampling gap (10m24s) straddled the
+  10–20-minute baseline window by seconds. The retention fix is
+  confirmed working: censored share fell from 69.5% to 15.5%.
+  Full report:
+  [docs/evaluation-2026-12-11.md](docs/evaluation-2026-12-11.md).
 
 ## What was built since 1 Dec 2026
 
@@ -204,7 +224,7 @@ Jupiter buy/sell probes, Devnet memo receipts), the deterministic
 scoring engine, the Research → Monitor → Decide → Act agent loop with
 nursery promotion and migration-aware drain detection, the Telegram
 notifier, the FastAPI audit dashboard, the evaluation-gate tooling,
-and 53 tests including a pre-push secret scan. The agent runs 24/7
+and 56 tests including a pre-push secret scan. The agent runs 24/7
 under systemd and has been collecting live decisions since 2 Dec 2026.
 
 ## Layout
