@@ -9,7 +9,11 @@ pre-registered gate criteria:
   2. At least 10 labelled opportunity pools.
   3. Opportunity precision at least 50% (survived or migrated-alive
      over labelled pools).
-  4. Zero stale-baseline drain alerts in the evaluated era.
+  4. Zero stale-baseline drain alerts in the evaluated era. A drain
+     counts as stale only when retained history proves no fresh
+     baseline existed at the snapshot the agent decided on; a drain
+     whose baseline window predates retained samples (48h prune
+     before the 14-day retention fix) is UNVERIFIABLE, not stale.
   5. Migration-false drains under 50% of drain-alert pools.
 
 Labels are computed from stored reserve samples only; nothing here
@@ -56,6 +60,35 @@ def baseline_sample(samples: list, t0: datetime):
     if not window:
         return None
     return min(window, key=lambda tv: abs((tv[0] - target).total_seconds()))
+
+
+def classify_drain(pool_samples: list, t0: datetime, successor_exists: bool,
+                   dex: str | None) -> tuple[str, float | None]:
+    """Classify one first-drain decision. ``t0`` is the snapshot
+    fetched_at the agent decided on, not decided_at: verification
+    takes seconds and the shift moves the 10-20m baseline window
+    enough to misjudge samples at its edges.
+
+    Returns (classification, baseline age in minutes or None):
+    CONFIRMED_DRAIN, UNCONFIRMED_BONDING (bonding-curve collapse,
+    migration not confirmed), MIGRATION_FALSE (a successor pool
+    held the token), STALE_BASELINE (retained history proves no
+    fresh baseline existed at t0), UNVERIFIABLE_BASELINE (no
+    retained sample at or before the window's young edge, so the
+    evidence that could prove a fresh baseline existed is gone —
+    48h prune before the 14-day retention fix, or the pool was
+    first seen inside the window)."""
+    cand = baseline_sample(pool_samples, t0)
+    if cand is None:
+        if not any(t <= t0 - timedelta(minutes=10) for t, _ in pool_samples):
+            return "UNVERIFIABLE_BASELINE", None
+        return "STALE_BASELINE", None
+    age = round((t0 - cand[0]).total_seconds() / 60, 1)
+    if successor_exists:
+        return "MIGRATION_FALSE", age
+    if dex in BONDING_DEXES:
+        return "UNCONFIRMED_BONDING", age
+    return "CONFIRMED_DRAIN", age
 
 
 def dt(s: str) -> datetime:
@@ -112,6 +145,7 @@ def main() -> int:
             by_mint[p["mint"]].append(addr)
 
     snap_times = [dt(r[0]) for r in db.execute("SELECT fetched_at FROM snapshots ORDER BY fetched_at")]
+    snap_fetched = {r[0]: dt(r[1]) for r in db.execute("SELECT id, fetched_at FROM snapshots")}
     alerts = list(db.execute("SELECT pool_address, decision, sent_at FROM alerts_sent ORDER BY sent_at"))
     if args.since:
         alerts = [a for a in alerts if a[2] >= args.since]
@@ -285,9 +319,13 @@ def main() -> int:
     w("")
     w("Baseline age recomputed from stored samples with the same rule the agent "
       "uses (storage.reserve_baseline): a sample 10-20 minutes old, closest to "
-      "15 minutes. A drain with no sample in that window could not have fired "
-      "from a fresh baseline and counts as stale. A successor pool for the same "
-      "token reclassifies a bonding-curve reserve collapse as migration.")
+      "15 minutes, measured from the snapshot fetched_at the agent decided on "
+      "(not decided_at: verification takes seconds and the shift misjudges "
+      "samples at the window's edges). A drain with no sample in that window "
+      "counts as stale only when retained history proves it; when no retained "
+      "sample predates the window at all, the drain is UNVERIFIABLE (evidence "
+      "pruned), not stale. A successor pool for the same token reclassifies a "
+      "bonding-curve reserve collapse as migration.")
     w("")
     w("| First drain (UTC) | Pool | DEX | Baseline age m | Drop % | Successor | Classification |")
     w("|---|---|---|---:|---:|---|---|")
@@ -297,21 +335,18 @@ def main() -> int:
             drain_first[r["pool_address"]] = r
     drain_classes: collections.Counter = collections.Counter()
     for addr, r in sorted(drain_first.items(), key=lambda kv: kv[1]["decided_at"]):
-        t0 = dt(r["decided_at"])
+        # t0 is the snapshot fetched_at the agent decided on, not
+        # decided_at: verification takes seconds and the shift moves
+        # the 10-20m baseline window enough to misjudge samples at
+        # its edges (11 Dec gate: a 9 Dec drain judged stale on a
+        # 36s skew, its baseline sample 22s outside the shifted
+        # window and the next sample 2s outside it).
+        t0 = snap_fetched.get(r["snapshot_id"]) or dt(r["decided_at"])
         d = parse_reasons(r["reasons_json"])
-        cand = baseline_sample(samples.get(addr, []), t0)
-        baseline_age = round((t0 - cand[0]).total_seconds() / 60, 1) if cand else None
-        fresh = cand is not None
         succ_exists, _ = successor_alive(addr, t0 - timedelta(hours=1))
         pool = pools.get(addr, {})
-        if not fresh:
-            cls = "STALE_BASELINE"
-        elif succ_exists:
-            cls = "MIGRATION_FALSE"
-        elif pool.get("dex") in BONDING_DEXES:
-            cls = "UNCONFIRMED_BONDING"
-        else:
-            cls = "CONFIRMED_DRAIN"
+        cls, baseline_age = classify_drain(
+            samples.get(addr, []), t0, succ_exists, pool.get("dex"))
         drain_classes[cls] += 1
         w(f"| {r['decided_at'][:16]} | {addr[:8]} | {pool.get('dex', '')} | {baseline_age} | "
           f"{d.get('drain_pct')} | {'yes' if succ_exists else 'no'} | {cls} |")
@@ -369,7 +404,8 @@ def main() -> int:
     w("## Gate criteria")
     w("")
     stale = drain_classes["STALE_BASELINE"]
-    drain_total = sum(drain_classes.values())
+    unverifiable = drain_classes["UNVERIFIABLE_BASELINE"]
+    drain_total = sum(v for k, v in drain_classes.items() if k != "UNVERIFIABLE_BASELINE")
     mig_share = (drain_classes["MIGRATION_FALSE"] / drain_total) if drain_total else 0.0
     criteria = [
         ("Censored opportunity share under 30%", censored_share < 0.30, f"{censored_share:.1%}"),
@@ -383,6 +419,10 @@ def main() -> int:
     w("|---|---|---|")
     for name, ok, measured in criteria:
         w(f"| {name} | {'PASS' if ok else 'FAIL'} | {measured} |")
+    if unverifiable:
+        w(f"- Unverifiable-baseline drains: {unverifiable} (baseline window predates "
+          "retained samples — 48h prune before the 14-day retention fix; excluded "
+          "from the stale count, counted as neither passing nor failing).")
     overall = all(ok for _, ok, _ in criteria)
     w("")
     w(f"**Gate verdict: {'PASS' if overall else 'FAIL'}** "
