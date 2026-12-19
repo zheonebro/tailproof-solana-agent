@@ -10,8 +10,9 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timedelta, timezone
 
-from .coingecko_client import CoinGeckoClient, parse_pool
+from .coingecko_client import CoinGeckoClient, FetchResult, parse_pool
 from .config import Config
+from .geckoterminal_client import MULTI_BATCH, GeckoTerminalClient
 from .notifier import TelegramNotifier, format_alert
 from .scoring import Decision, PoolMetrics, evaluate
 from .solana_verifier import SolanaVerifier
@@ -77,7 +78,12 @@ class Agent:
                  notifier: TelegramNotifier | None = None):
         self.cfg = cfg
         self.store = store or Store()
-        self.client = client or CoinGeckoClient(cfg.coingecko_api_key)
+        if client is not None:
+            self.client = client
+        elif cfg.data_source == "geckoterminal":
+            self.client = GeckoTerminalClient()
+        else:
+            self.client = CoinGeckoClient(cfg.coingecko_api_key)
         self.verifier = verifier or SolanaVerifier(
             cfg.solana_rpc_urls, cfg.solana_devnet_rpc_url, cfg.devnet_keypair_path
         )
@@ -217,13 +223,55 @@ class Agent:
             if not (e.get("kind") == "nursery" and self._monitor_cycles % NURSERY_CHECK_EVERY != 1)
         ]
         entries.sort(key=self._priority_key)
+        prefetched = await self._prefetch_monitor(entries)
 
         async def _segment(entry):
             async with self._segments:
-                return await self._monitor_one(entry)
+                return await self._monitor_one(entry, prefetched.get(entry["pool_address"]))
 
         outcomes = await asyncio.gather(*(_segment(e) for e in entries))
         return [o for o in outcomes if o is not None]
+
+    async def _prefetch_monitor(self, entries: list[dict]) -> dict[str, FetchResult]:
+        """Batch-fetch tracked pools when the client supports it
+        (GeckoTerminal free tier: ~30 calls/minute cannot afford one
+        call per pool). Each pool keeps its own auditable snapshot:
+        the pool object plus the included token/dex records it
+        references. A failed chunk skips those pools this cycle
+        instead of falling back to per-pool calls that would blow
+        the rate limit."""
+        pools_multi = getattr(self.client, "pools_multi", None)
+        if pools_multi is None or not entries:
+            return {}
+        prefetched: dict[str, FetchResult] = {}
+        addresses = [e["pool_address"] for e in entries]
+        for start in range(0, len(addresses), MULTI_BATCH):
+            chunk = addresses[start:start + MULTI_BATCH]
+            try:
+                result = await pools_multi("solana", chunk)
+            except Exception as exc:
+                print(f"[tailproof] monitor batch fetch failed ({len(chunk)} pools): {exc}")
+                continue
+            included = result.raw.get("included", []) or []
+            for item in result.raw.get("data", []) or []:
+                address = (item.get("attributes", {}) or {}).get("address", "")
+                if not address:
+                    continue
+                rel = item.get("relationships", {}) or {}
+                wanted = {
+                    (rel.get(key, {}).get("data", {}) or {}).get("id")
+                    for key in ("base_token", "quote_token", "dex")
+                }
+                raw = {
+                    "data": item,
+                    "included": [inc for inc in included if inc.get("id") in wanted],
+                }
+                prefetched[address] = FetchResult(
+                    endpoint="/networks/solana/pools/multi",
+                    fetched_at=result.fetched_at,
+                    raw=raw,
+                )
+        return prefetched
 
     def _priority_key(self, entry: dict) -> tuple[int, float]:
         """Download-manager queue order: opportunity pools first, then
@@ -238,13 +286,28 @@ class Agent:
                 decline = latest[1] / baseline
         return (kind_rank, decline)
 
-    async def _monitor_one(self, entry: dict) -> dict | None:
+    async def _monitor_one(self, entry: dict, prefetched: FetchResult | None = None) -> dict | None:
         address = entry["pool_address"]
-        try:
-            result = await self.client.pool_detail("solana", address)
-        except Exception as exc:  # one failing pool must not starve the cycle
-            print(f"[tailproof] monitor fetch failed for {address}: {exc}")
+        if prefetched is not None:
+            result = prefetched
+        elif hasattr(self.client, "pools_multi"):
+            # Batch mode: a pool missing from the batch response was
+            # either in a failed chunk or delisted upstream. Skip it
+            # this cycle; per-pool fallback would blow the free
+            # rate limit. A pool unseen for over 24 hours is delisted
+            # for good and leaves tracking.
+            latest = self.store.latest_reserve(address)
+            if latest:
+                unseen_minutes = (_now() - datetime.fromisoformat(latest[0])).total_seconds() / 60.0
+                if unseen_minutes > MAX_POOL_AGE_MINUTES:
+                    self.store.watch_remove(address)
             return None
+        else:
+            try:
+                result = await self.client.pool_detail("solana", address)
+            except Exception as exc:  # one failing pool must not starve the cycle
+                print(f"[tailproof] monitor fetch failed for {address}: {exc}")
+                return None
         snapshot_id = self.store.save_snapshot(result.fetched_at, result.endpoint, address, result.raw)
         data = result.raw.get("data")
         if not data:

@@ -213,3 +213,40 @@ def test_monitor_interval_is_90s_for_coingecko_budget():
     # 7 Dec 2026 gate: 2,243.5 calls/hour vs the 500k Analyst cap, ~136k
     # already spent — 60s projects to ~585k by 15 Dec, 90s to ~436k.
     assert MONITOR_INTERVAL_S == 90
+
+
+class BatchFakeClient(FakeClient):
+    """FakeClient with pools_multi: monitor must batch, not call
+    pool_detail per pool (GeckoTerminal free rate limit)."""
+
+    def __init__(self, detail_reserve=48_210):
+        super().__init__(detail_reserve)
+        self.multi_calls = 0
+        self.detail_calls = 0
+
+    async def pool_detail(self, network, address):
+        self.detail_calls += 1
+        return await super().pool_detail(network, address)
+
+    async def pools_multi(self, network, addresses):
+        self.multi_calls += 1
+        now = datetime.now(timezone.utc).isoformat()
+        return FetchResult("/networks/solana/pools/multi", now, {
+            "data": [_pool_item(a, self.detail_reserve) for a in addresses],
+            "included": [{"id": "raydium", "type": "dex"}],
+        })
+
+
+def test_monitor_cycle_batches_through_pools_multi(tmp_path):
+    store = Store(str(tmp_path / "test.db"))
+    client = BatchFakeClient()
+    agent = Agent(Config(), store=store, client=client,
+                  verifier=FakeVerifier(), notifier=FakeNotifier())
+    now = datetime.now(timezone.utc).isoformat()
+    for address in ("PoolStrong111", "PoolSecond222"):
+        store.watch_add(address, 48_210, now, kind="watch")
+        store.add_reserve_sample(address, now, 48_210)
+    outcomes = asyncio.run(agent.monitor_cycle())
+    assert client.multi_calls == 1
+    assert client.detail_calls == 0
+    assert len(outcomes) == 2

@@ -94,6 +94,15 @@ client also wraps `/tokens/{address}`, `/pools/{address}/ohlcv/minute`,
 and `/simple/price`. Screens that show this data carry the
 "Data by Coingecko API" attribution.
 
+Fallback (added 19 Dec 2026, after the Analyst monthly credit cap was
+exhausted): `DATA_SOURCE=geckoterminal` switches discovery and
+monitoring to the free GeckoTerminal public API, which serves the same
+JSON:API pool objects. The monitor batches through `pools/multi`
+(30 addresses per call) to stay inside the free rate limit, and
+megafilter is substituted by `new_pools` page 2. Scoring, safety
+checks, alerts, and receipts are unchanged; every snapshot records the
+real endpoint it came from.
+
 ## Role of Solana
 
 - **Mainnet read-only RPC** — SPL mint/freeze authority state and top-10
